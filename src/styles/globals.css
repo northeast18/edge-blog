@@ -1,0 +1,584 @@
+@import './tokens.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-bg text-fg antialiased;
+    font-family: var(--font-body);
+    font-size: var(--font-size-base);
+    line-height: var(--line-height);
+    overflow-x: clip;
+    /* Optional global background image (theme settings). The first layer is a
+       theme-tinted scrim that keeps text readable; vars are set in lib/theme.ts. */
+    background-image:
+      linear-gradient(
+        rgb(var(--c-bg) / var(--eb-bg-scrim, 0)),
+        rgb(var(--c-bg) / var(--eb-bg-scrim, 0))
+      ),
+      var(--eb-bg-image, none);
+    background-size: cover, var(--eb-bg-size, cover);
+    background-repeat: no-repeat, var(--eb-bg-repeat, no-repeat);
+    background-position: center, var(--eb-bg-position, center);
+    background-attachment: fixed, var(--eb-bg-attachment, fixed);
+  }
+
+  /* 移动端固定背景会带来滚动卡顿和错位，统一退回 scroll。 */
+  @media (max-width: 767px) {
+    body {
+      background-attachment: scroll, scroll;
+    }
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    @apply font-heading font-semibold text-fg;
+    line-height: 1.15;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  /* Visible, consistent focus ring for keyboard users. */
+  :focus-visible {
+    outline: 2px solid rgb(var(--c-focus) / 0.9);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: rgb(var(--c-brand) / 0.2);
+  }
+
+  a {
+    @apply text-brand;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--c-faint) / 0.5) transparent;
+  }
+}
+
+@layer components {
+  /* ---- article typography (the reading surface) ------------------------ */
+  .prose-article {
+    @apply text-fg;
+    font-size: 1.0625rem;
+    line-height: var(--line-height);
+  }
+  .prose-article > * + * {
+    margin-top: 1.15em;
+  }
+  .prose-article h2,
+  .prose-article h3,
+  .prose-article h4,
+  .prose-article [id] {
+    scroll-margin-top: calc(var(--eb-header-h, 64px) + 1.5rem);
+  }
+  .prose-article h2 {
+    @apply mt-12 mb-4 text-2xl;
+  }
+  .prose-article h3 {
+    @apply mt-9 mb-3 text-xl;
+  }
+  .prose-article h4 {
+    @apply mt-7 mb-2 text-lg;
+  }
+  .prose-article p,
+  .prose-article li {
+    @apply text-fg/90;
+  }
+  .prose-article a {
+    @apply font-medium text-brand underline decoration-brand/30 underline-offset-4 transition-colors hover:decoration-brand;
+  }
+  .prose-article ul {
+    @apply list-disc pl-6;
+  }
+  .prose-article ol {
+    @apply list-decimal pl-6;
+  }
+  .prose-article li + li {
+    margin-top: 0.35em;
+  }
+  .prose-article blockquote {
+    @apply border-l-2 border-brand/40 pl-4 italic text-muted;
+  }
+  .prose-article code:not(pre code) {
+    @apply rounded-md bg-surface-2 px-1.5 py-0.5 font-mono text-[0.85em] text-fg;
+  }
+  .prose-article pre {
+    @apply my-6 overflow-x-auto rounded-xl bg-surface-2 p-4 text-sm leading-relaxed;
+  }
+  .prose-article pre code {
+    @apply bg-transparent p-0 font-mono;
+  }
+  /* Code block + its copy button (markup built in lib/markdown.ts). */
+  .prose-article .code-block {
+    @apply relative my-6;
+  }
+  .prose-article .code-block pre {
+    @apply my-0;
+  }
+  .prose-article .code-copy {
+    @apply absolute right-2 top-2 z-10 rounded-lg bg-surface px-2 py-1 text-xs font-medium text-muted opacity-0 shadow-pop transition-opacity;
+  }
+  .prose-article .code-block:hover .code-copy,
+  .prose-article .code-copy:focus-visible {
+    @apply opacity-100;
+  }
+  @media (hover: none) {
+    .prose-article .code-copy {
+      @apply opacity-100;
+    }
+  }
+  .prose-article img {
+    @apply my-6 rounded-xl;
+  }
+  .prose-article hr {
+    @apply my-10 border-border;
+  }
+  /* 宽表格在手机上必须能横向滑动，否则会把整页撑出横向滚动条。 */
+  .prose-article .table-scroll {
+    @apply my-6 overflow-x-auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .prose-article table {
+    @apply border-collapse text-sm;
+    margin: 0;
+    width: max-content;
+    min-width: 100%;
+  }
+  .prose-article .table-scroll > table {
+    margin: 0;
+  }
+  .prose-article th,
+  .prose-article td {
+    @apply border border-border px-3 py-2 text-left;
+  }
+  .prose-article th {
+    @apply bg-surface-2 font-semibold;
+  }
+  /* GitHub-style task lists (marked emits a bare disabled checkbox). */
+  .prose-article li:has(> input[type='checkbox']) {
+    list-style: none;
+    margin-left: -1.25rem;
+  }
+  .prose-article input[type='checkbox'] {
+    @apply mr-2 h-4 w-4 translate-y-0.5 accent-brand;
+  }
+
+  /* 手机端正文：字号回落到 16px，行高略放松，标题层级收紧，
+     让一屏能落下更多内容，同时避免 h2 比正文大得过于突兀。 */
+  @media (max-width: 639px) {
+    .prose-article {
+      font-size: 1rem;
+      line-height: calc(var(--line-height) + 0.05);
+    }
+    .prose-article h2 {
+      @apply mt-9 mb-3 text-xl;
+    }
+    .prose-article h3 {
+      @apply mt-7 mb-2.5 text-lg;
+    }
+    .prose-article h4 {
+      @apply mt-6 mb-2 text-base;
+    }
+    .prose-article pre {
+      @apply rounded-lg p-3.5 text-[13px];
+    }
+    .prose-article th,
+    .prose-article td {
+      @apply px-2.5 py-1.5;
+    }
+    .prose-article blockquote {
+      @apply pl-3.5;
+    }
+    .prose-article ul,
+    .prose-article ol {
+      @apply pl-5;
+    }
+  }
+
+  /* ---- glass system ----------------------------------------------------- */
+  /* 玻璃只在“有内容从背后经过”的地方使用：顶栏、粘性栏、弹层、悬浮播放器。
+     静态卡片默认平面；纯色页面上的玻璃只会变成灰白块。 */
+  .eb-glass-bar {
+    background-color: rgb(var(--glass-tint) / var(--glass-bar-alpha));
+    background-image: linear-gradient(
+      180deg,
+      rgb(var(--glass-tint) / var(--glass-highlight-alpha)),
+      rgb(var(--glass-tint) / 0)
+    );
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(180%) brightness(var(--glass-brightness));
+    backdrop-filter: blur(var(--glass-blur)) saturate(180%) brightness(var(--glass-brightness));
+    border-bottom: 1px solid rgb(var(--c-fg) / var(--glass-border-alpha));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-highlight-alpha) * 0.6));
+  }
+
+  .eb-glass-panel {
+    background-color: rgb(var(--glass-tint) / var(--glass-panel-alpha));
+    background-image: linear-gradient(
+      180deg,
+      rgb(var(--glass-tint) / calc(var(--glass-highlight-alpha) * 0.6)),
+      rgb(var(--glass-tint) / 0)
+    );
+    -webkit-backdrop-filter: blur(24px) saturate(170%) brightness(var(--glass-brightness));
+    backdrop-filter: blur(24px) saturate(170%) brightness(var(--glass-brightness));
+    border: 1px solid rgb(var(--c-fg) / var(--glass-border-alpha));
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / calc(var(--glass-highlight-alpha) * 0.5));
+  }
+
+  .eb-glass-chip {
+    background-color: rgb(var(--glass-tint) / var(--glass-chip-alpha));
+    -webkit-backdrop-filter: blur(12px) saturate(160%);
+    backdrop-filter: blur(12px) saturate(160%);
+    border: 1px solid rgb(var(--c-fg) / var(--glass-border-alpha));
+  }
+
+  /* 旧类名保留为别名，避免用户自定义 CSS 失效。 */
+  .eb-glass {
+    @apply eb-glass-bar;
+  }
+  .eb-glass-surface {
+    @apply eb-glass-panel;
+  }
+
+  /* 不支持背景模糊时提高不透明度，而不是假装透明。 */
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .eb-glass-bar,
+    .eb-glass {
+      background-color: rgb(var(--c-bg) / 0.94);
+      background-image: none;
+    }
+    .eb-glass-panel,
+    .eb-glass-surface {
+      background-color: rgb(var(--c-surface) / 0.96);
+      background-image: none;
+    }
+    .eb-glass-chip {
+      background-color: rgb(var(--c-surface) / 0.9);
+    }
+  }
+
+  /* Windows 关闭“透明效果”时略增不透明度，但不退回实底。 */
+  @media (prefers-reduced-transparency: reduce) {
+    .eb-glass-bar,
+    .eb-glass {
+      background-color: rgb(var(--glass-tint) / calc(var(--glass-bar-alpha) + 0.14));
+    }
+    .eb-glass-panel,
+    .eb-glass-surface {
+      background-color: rgb(var(--glass-tint) / calc(var(--glass-panel-alpha) + 0.12));
+    }
+  }
+
+  /* ---- header over media ------------------------------------------------ */
+  /* 透明顶栏压在英雄区图片/视频上时，强制白字 + 顶部深色 scrim，
+     不再依赖主题的 text-muted，也不采样图片亮度。 */
+  .eb-header-on-media {
+    color: rgb(255 255 255 / 0.94);
+    background: linear-gradient(
+      180deg,
+      rgb(0 0 0 / 0.42),
+      rgb(0 0 0 / 0.16) 62%,
+      rgb(0 0 0 / 0) 100%
+    );
+    border-bottom-color: transparent;
+    text-shadow: var(--eb-hero-text-shadow);
+  }
+  .eb-header-on-media .eb-logo-text,
+  .eb-header-on-media .eb-header-nav a {
+    color: rgb(255 255 255 / 0.94);
+    text-shadow: var(--eb-hero-text-shadow);
+  }
+  .eb-header-on-media .eb-header-nav a[aria-current='page'],
+  .eb-header-on-media .eb-header-nav a:hover {
+    color: #fff;
+  }
+  .eb-header-on-media .eb-nav-pill a[aria-current='page'] {
+    background-color: rgb(255 255 255 / 0.18);
+  }
+  .eb-header-on-media .eb-icon-btn,
+  .eb-header-on-media .eb-header-actions svg {
+    color: rgb(255 255 255 / 0.92);
+    filter: var(--eb-hero-icon-shadow);
+  }
+  .eb-header-on-media .eb-icon-btn:hover {
+    background-color: rgb(255 255 255 / 0.16);
+    color: #fff;
+  }
+  /* 顶栏里的弹层/移动菜单仍按正常主题取色，不继承压媒体的白字。 */
+  .eb-header-on-media .eb-glass-panel,
+  .eb-header-on-media .eb-glass-panel * {
+    text-shadow: none;
+  }
+  .eb-header-on-media .eb-glass-panel a,
+  .eb-header-on-media .eb-glass-panel button,
+  .eb-header-on-media .eb-glass-panel svg {
+    color: rgb(var(--c-fg));
+    filter: none;
+  }
+  .eb-header-on-media .eb-glass-panel a.text-muted,
+  .eb-header-on-media .eb-glass-panel button.text-muted {
+    color: rgb(var(--c-muted));
+  }
+  .eb-header-on-media .eb-logo-mark {
+    background-color: #fff;
+    color: #101214;
+  }
+
+  /* ---- header icon buttons ---------------------------------------------- */
+  .eb-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    border-radius: var(--radius);
+    color: rgb(var(--c-muted));
+    transition: color 120ms ease, background-color 120ms ease;
+  }
+  .eb-icon-btn:hover {
+    background-color: rgb(var(--c-fg) / 0.06);
+    color: rgb(var(--c-fg));
+  }
+  .eb-icon-btn:focus-visible {
+    outline-offset: 1px;
+  }
+  /* 触屏上 32px 的图标按钮偏小，放宽到 36px 更接近可点击尺寸。 */
+  @media (max-width: 639px) {
+    .eb-icon-btn {
+      width: 2.25rem;
+      height: 2.25rem;
+    }
+  }
+
+  /* ---- hero sizing ------------------------------------------------------ */
+  /* 三档高度：全屏 / 固定高度 / 自适应。自定义高度写在 --eb-hero-h，
+     移动端默认回落到 320px，避免 480px 在手机上几乎占满整屏。 */
+  .eb-hero-full {
+    min-height: 100vh;
+    min-height: 100svh;
+  }
+  .eb-hero-fixed {
+    min-height: var(--eb-hero-h, 480px);
+  }
+  @media (max-width: 767px) {
+    .eb-hero-fixed {
+      min-height: var(--eb-hero-h-sm, 320px);
+    }
+  }
+  /* 全屏英雄区压在静态/粘性顶栏下面时向上提一个顶栏高度。 */
+  .eb-hero-pull {
+    margin-top: calc(-1 * var(--eb-header-h, 64px));
+  }
+  /* 无媒体时的纸张底纹：用极淡的点阵代替渐变，静态且不抢内容。 */
+  .eb-hero-paper {
+    background-image:
+      radial-gradient(120% 120% at 0% 0%, rgb(var(--c-brand) / 0.1), transparent 55%),
+      radial-gradient(100% 100% at 100% 0%, rgb(var(--c-brand) / 0.06), transparent 52%);
+  }
+  .eb-hero-pull-left {
+    margin-top: calc(-1 * var(--eb-header-h, 64px));
+  }
+  @media (min-width: 1024px) {
+    /* 左侧导航在桌面端脱离文档流，不需要上提。 */
+    .eb-hero-pull-left {
+      margin-top: 0;
+    }
+  }
+
+  /* ---- index elements --------------------------------------------------- */
+  .eb-index-num {
+    font-size: 0.75rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: rgb(var(--c-faint));
+  }
+  .eb-kicker {
+    font-size: 0.75rem;
+    line-height: 1.2;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: rgb(var(--c-muted));
+  }
+  /* 行式索引：hover 时编号与标题同时变强调色。 */
+  .eb-index-row .eb-index-num {
+    transition: color 120ms ease;
+  }
+  .eb-index-row:hover .eb-index-num {
+    color: rgb(var(--c-brand));
+  }
+
+  /* ---- hero scrims ------------------------------------------------------ */
+  .eb-hero-scrim {
+    z-index: 3;
+    background: rgb(var(--c-bg) / var(--eb-hero-ol-light, 0));
+  }
+  [data-mode='dark'] .eb-hero-scrim {
+    background: rgb(var(--c-bg) / var(--eb-hero-ol-dark, 0));
+  }
+
+  /* 压在图片/视频上的文字与图标。 */
+  .eb-on-media {
+    text-shadow: var(--eb-hero-text-shadow);
+  }
+  .eb-media-icon {
+    filter: var(--eb-hero-icon-shadow);
+  }
+
+  /* ---- layout rail ------------------------------------------------------ */
+  .rail-sticky {
+    position: sticky;
+    top: calc(var(--eb-header-h, 64px) + 2rem);
+  }
+}
+
+@layer utilities {
+  .container-page {
+    width: 100%;
+    max-width: 1200px;
+    margin-inline: auto;
+    /* viewport-fit=cover 下横屏刘海会压住内容，用 max() 让出安全区。 */
+    padding-left: max(var(--gutter), env(safe-area-inset-left));
+    padding-right: max(var(--gutter), env(safe-area-inset-right));
+  }
+  .container-reading {
+    width: 100%;
+    max-width: var(--max-width);
+    margin-inline: auto;
+  }
+  .text-balance {
+    text-wrap: balance;
+  }
+  .text-pretty {
+    text-wrap: pretty;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  /* Hide native browser media controls from background video decks. */
+  .eb-hero-video::-webkit-media-controls,
+  .eb-hero-video::-webkit-media-controls-panel,
+  .eb-hero-video::-webkit-media-controls-enclosure {
+    display: none !important;
+  }
+  .eb-hero-video::-moz-media-controls {
+    display: none !important;
+  }
+
+  /* Two stacked hero video decks. The visible deck is never seeked; the parked
+     one sits above at 0.1% opacity so Chrome keeps compositing and decoding it. */
+  .eb-hero-video {
+    z-index: 1;
+    opacity: 0;
+  }
+  .eb-hero-video.is-active {
+    z-index: 1;
+    opacity: 1;
+  }
+  .eb-hero-video.is-standby {
+    z-index: 2;
+    opacity: 0.001;
+  }
+
+  .eb-logo-text {
+    text-shadow: var(--eb-hero-text-shadow);
+  }
+
+  .eb-header-nav a {
+    text-shadow: var(--eb-hero-text-shadow);
+  }
+
+  .eb-header-actions svg {
+    color: var(--eb-header-action-color, currentColor);
+    filter: var(--eb-hero-icon-shadow);
+  }
+
+  /* Hero scroll cue, paused when reduced motion is requested. */
+  .eb-scroll-cue {
+    animation: eb-cue 2.4s ease-in-out infinite;
+  }
+  @keyframes eb-cue {
+    0%,
+    100% {
+      transform: translateY(0);
+      opacity: 0.55;
+    }
+    50% {
+      transform: translateY(4px);
+      opacity: 1;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .eb-scroll-cue {
+      animation: none;
+    }
+    html {
+      scroll-behavior: auto;
+    }
+  }
+}
+
+/* ---- higher contrast ----------------------------------------------------- */
+@media (prefers-contrast: more) {
+  :root {
+    --c-muted: 62 68 64;
+    --c-faint: 92 98 94;
+    --c-border: 168 168 160;
+  }
+  [data-mode='dark'] {
+    --c-muted: 206 212 207;
+    --c-faint: 174 180 175;
+    --c-border: 92 98 102;
+  }
+  .eb-icon-btn {
+    color: rgb(var(--c-fg));
+  }
+}
+
+/* ---- print --------------------------------------------------------------- */
+@media print {
+  header,
+  footer,
+  aside,
+  nav,
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff !important;
+    color: #000 !important;
+    font-size: 11pt;
+  }
+  .prose-article {
+    max-width: none;
+  }
+  .prose-article a {
+    color: #000;
+    text-decoration: underline;
+  }
+  .prose-article a[href^='http']::after {
+    content: ' (' attr(href) ')';
+    font-size: 9pt;
+    color: #555;
+  }
+}

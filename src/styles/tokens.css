@@ -1,0 +1,265 @@
+/**
+ * Design tokens v2 —「索引 / Index」。
+ *
+ * Layers:
+ *   1. base            -> fonts, rhythm, status colours, fallback palette
+ *   2. theme presets   -> full neutral palette + accent, light/dark per preset
+ *   3. mode            -> color-scheme + status + glass defaults shared by presets
+ *
+ * Values are space-separated RGB channels so Tailwind can express alpha with
+ * `rgb(var(--c-bg) / <alpha-value>)`.
+ *
+ * Brand shades (`--c-brand-fg`, `--c-brand-hover`, `--c-brand-active`) and the
+ * neutral ramp (surface / border / muted) are recomputed at runtime by
+ * `applyTheme` (see src/lib/theme.ts) when the owner sets a custom background.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* shape & rhythm (runtime-adjustable) */
+  --radius: 12px;
+  --max-width: 100%;
+  --font-size-base: 16px;
+  --line-height: 1.7;
+  --gutter: 1.5rem;
+
+  /* elevation:靠投影分区,而不是靠边线 */
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.05), 0 10px 30px -14px rgb(15 23 42 / 0.16);
+  --shadow-lift: 0 2px 6px rgb(15 23 42 / 0.06), 0 22px 48px -18px rgb(15 23 42 / 0.24);
+  --shadow-pop: 0 24px 64px -24px rgb(15 23 42 / 0.3), 0 6px 20px -8px rgb(15 23 42 / 0.1);
+
+  /* status (light) */
+  --c-danger: 180 45 38;
+  --c-success: 22 122 74;
+  --c-warning: 154 90 8;
+
+  /* 系统字体栈：不依赖网络加载。 */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+  --font-serif: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'SimSun', Georgia,
+    'Times New Roman', serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, 'Liberation Mono',
+    monospace;
+  --font-heading: var(--font-sans);
+  --font-body: var(--font-sans);
+
+  /* 压在图片/视频上的文字阴影：只在真正需要时使用。 */
+  --eb-hero-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 8px 28px rgba(0, 0, 0, 0.35);
+  --eb-hero-icon-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+
+  /* 玻璃材质：默认纸白顶栏。透明度的最终值由 applyTheme 写入。 */
+  --glass-tint: 255 255 255;
+  --glass-bar-alpha: 0.34;
+  --glass-panel-alpha: 0.56;
+  --glass-chip-alpha: 0.15;
+  --glass-border-alpha: 0.1;
+  --glass-highlight-alpha: 0.18;
+  --glass-blur: 28px;
+  --glass-brightness: 1.02;
+
+  /* 首个 paint 之前的兜底调色板（等同 ink 亮色）。 */
+  --c-bg: 246 247 255;
+  --c-surface: 255 255 255;
+  --c-surface-2: 238 240 253;
+  --c-border: 224 227 250;
+  --c-fg: 18 20 45;
+  --c-muted: 74 78 112;
+  --c-faint: 134 138 176;
+  --c-brand: 79 70 229;
+  --c-brand-fg: 255 255 255;
+  --c-brand-hover: 67 56 202;
+  --c-brand-active: 55 48 163;
+  --c-focus: 79 70 229;
+}
+
+/* 手机端留白收窄：同样的内容能多放 2–3 个汉字/行，长标题少折一行。 */
+@media (max-width: 639px) {
+  :root {
+    --gutter: 1.125rem;
+  }
+}
+
+/* ---- presets · light ---------------------------------------------------- */
+/* 每个预设一套完整中性色；后台的色板缩略图直接复用这些变量。 */
+
+[data-theme='ink'] {
+  --c-bg: 246 247 255;
+  --c-surface: 255 255 255;
+  --c-surface-2: 238 240 253;
+  --c-border: 224 227 250;
+  --c-fg: 18 20 45;
+  --c-muted: 74 78 112;
+  --c-faint: 134 138 176;
+  --c-brand: 79 70 229;
+  --c-brand-fg: 255 255 255;
+}
+
+[data-theme='midnight'] {
+  --c-bg: 244 249 253;
+  --c-surface: 255 255 255;
+  --c-surface-2: 232 243 252;
+  --c-border: 216 234 248;
+  --c-fg: 10 28 44;
+  --c-muted: 60 86 108;
+  --c-faint: 124 148 172;
+  --c-brand: 2 132 199;
+  --c-brand-fg: 255 255 255;
+}
+
+[data-theme='solar'] {
+  --c-bg: 253 249 243;
+  --c-surface: 255 255 255;
+  --c-surface-2: 251 241 229;
+  --c-border: 243 228 210;
+  --c-fg: 42 26 12;
+  --c-muted: 116 82 52;
+  --c-faint: 168 134 100;
+  --c-brand: 234 88 12;
+  --c-brand-fg: 255 255 255;
+}
+
+[data-theme='seasaltt'] {
+  --c-bg: 244 251 249;
+  --c-surface: 255 255 255;
+  --c-surface-2: 229 246 241;
+  --c-border: 210 238 231;
+  --c-fg: 8 34 30;
+  --c-muted: 44 96 88;
+  --c-faint: 112 160 150;
+  --c-brand: 13 148 136;
+  --c-brand-fg: 255 255 255;
+}
+
+[data-theme='forest'] {
+  --c-bg: 245 251 245;
+  --c-surface: 255 255 255;
+  --c-surface-2: 233 247 232;
+  --c-border: 214 238 213;
+  --c-fg: 14 36 16;
+  --c-muted: 56 100 58;
+  --c-faint: 122 164 124;
+  --c-brand: 22 163 74;
+  --c-brand-fg: 255 255 255;
+}
+
+[data-theme='cyber'] {
+  --c-bg: 253 247 254;
+  --c-surface: 255 255 255;
+  --c-surface-2: 250 236 252;
+  --c-border: 244 220 246;
+  --c-fg: 40 12 44;
+  --c-muted: 110 62 118;
+  --c-faint: 170 124 178;
+  --c-brand: 192 38 211;
+  --c-brand-fg: 255 255 255;
+}
+
+/* ---- mode · dark --------------------------------------------------------- */
+
+[data-mode='dark'] {
+  color-scheme: dark;
+
+  --c-danger: 248 113 113;
+  --c-success: 74 222 128;
+  --c-warning: 251 191 36;
+
+  --glass-tint: 18 20 24;
+  --glass-bar-alpha: 0.46;
+  --glass-panel-alpha: 0.68;
+  --glass-chip-alpha: 0.24;
+  --glass-border-alpha: 0.14;
+  --glass-highlight-alpha: 0.08;
+  --glass-brightness: 0.98;
+
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 14px 34px -18px rgb(0 0 0 / 0.6);
+  --shadow-lift: 0 2px 8px rgb(0 0 0 / 0.35), 0 22px 48px -20px rgb(0 0 0 / 0.7);
+  --shadow-pop: 0 24px 64px -24px rgb(0 0 0 / 0.75), 0 6px 20px -8px rgb(0 0 0 / 0.4);
+}
+
+/* ---- presets · dark ------------------------------------------------------ */
+
+[data-theme='ink'][data-mode='dark'] {
+  --c-bg: 13 14 28;
+  --c-surface: 18 20 36;
+  --c-surface-2: 24 27 46;
+  --c-border: 38 42 66;
+  --c-fg: 232 233 248;
+  --c-muted: 158 162 194;
+  --c-faint: 112 116 152;
+  --c-brand: 129 140 248;
+  --c-brand-fg: 13 14 28;
+}
+
+[data-theme='midnight'][data-mode='dark'] {
+  --c-bg: 6 15 24;
+  --c-surface: 10 22 34;
+  --c-surface-2: 15 30 45;
+  --c-border: 28 48 68;
+  --c-fg: 224 240 252;
+  --c-muted: 144 172 194;
+  --c-faint: 98 126 150;
+  --c-brand: 56 189 248;
+  --c-brand-fg: 6 15 24;
+}
+
+[data-theme='solar'][data-mode='dark'] {
+  --c-bg: 24 14 8;
+  --c-surface: 32 20 11;
+  --c-surface-2: 42 27 15;
+  --c-border: 64 42 24;
+  --c-fg: 250 236 222;
+  --c-muted: 200 162 132;
+  --c-faint: 148 114 86;
+  --c-brand: 251 146 60;
+  --c-brand-fg: 24 14 8;
+}
+
+[data-theme='seasaltt'][data-mode='dark'] {
+  --c-bg: 5 18 17;
+  --c-surface: 9 28 26;
+  --c-surface-2: 14 37 34;
+  --c-border: 24 58 53;
+  --c-fg: 218 244 238;
+  --c-muted: 138 194 184;
+  --c-faint: 92 142 133;
+  --c-brand: 45 212 191;
+  --c-brand-fg: 5 18 17;
+}
+
+[data-theme='forest'][data-mode='dark'] {
+  --c-bg: 6 17 7;
+  --c-surface: 10 26 12;
+  --c-surface-2: 15 35 17;
+  --c-border: 28 56 30;
+  --c-fg: 224 246 224;
+  --c-muted: 150 198 150;
+  --c-faint: 104 150 105;
+  --c-brand: 74 222 128;
+  --c-brand-fg: 6 17 7;
+}
+
+[data-theme='cyber'][data-mode='dark'] {
+  --c-bg: 20 6 24;
+  --c-surface: 28 10 33;
+  --c-surface-2: 37 15 43;
+  --c-border: 60 30 66;
+  --c-fg: 250 232 252;
+  --c-muted: 204 160 212;
+  --c-faint: 152 112 160;
+  --c-brand: 232 121 249;
+  --c-brand-fg: 20 6 24;
+}
+
+/* Smooth cross-fade when switching themes via the View Transitions API. */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.2s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation-duration: 0s;
+  }
+}

@@ -79,6 +79,7 @@ export const DEFAULT_SETTINGS: PublicSettings = {
     cardStyle: 'magazine',
     cardSize: 'md',
     cardBlur: 'none',
+    showExcerpt: true,
     postsPerPage: 9,
     hero: {
       width: 'contained',
@@ -112,7 +113,6 @@ export const DEFAULT_SETTINGS: PublicSettings = {
   },
   navigation: [
     { id: 'nav-home', label: '首页', href: '/', external: false, newTab: false },
-    { id: 'nav-posts', label: '文章', href: '/posts', external: false, newTab: false },
     { id: 'nav-columns', label: '专栏', href: '/columns', external: false, newTab: false },
     { id: 'nav-archive', label: '归档', href: '/archive', external: false, newTab: false },
     { id: 'nav-tags', label: '标签', href: '/tags', external: false, newTab: false },
@@ -197,6 +197,7 @@ export const AI_DEFAULTS: AiSettings = {
   apiKey: '',
   monidApiKey: '',
   model: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+  visionModel: '',
   temperature: 0.7,
   maxTokens: 2048,
   timeoutMs: 300_000,

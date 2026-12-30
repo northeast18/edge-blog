@@ -41,19 +41,50 @@ const UPLOAD_TIMEOUT_MS = 300_000;
  * 30 秒必然不够；但也不能不设上限——请求挂死时界面会一直转圈。取值都比服务端
  * 自己的预算略大，让服务端先返回明确的错误，而不是前端先掐断。
  */
+/**
+ * 「AI 设置 → 请求超时」对应的前端等待上限基准。
+ *
+ * 服务端按该值限制一次 AI 请求(默认 5 分钟),前端必须比它多留一点,
+ * 否则用户把超时调大后仍会被旧的固定 330 秒掐断。
+ */
+let aiRequestBudgetMs: number | null = null;
+
+/** 读取 /ai/settings 后同步进来;传空值恢复默认 300 秒。 */
+export function setAiRequestBudget(ms: number | null | undefined): void {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) {
+    aiRequestBudgetMs = null;
+    return;
+  }
+  aiRequestBudgetMs = Math.min(900_000, Math.max(10_000, Math.round(ms)));
+}
+
 function timeoutForPath(path: string): number {
   // 公众号推送：服务端整条推送预算 100 秒（见 WECHAT_PUSH_BUDGET_MS）。
   if (path.startsWith('/wechat/posts/') && path.endsWith('/draft')) return 130_000;
-  // AI 生成的单次请求上限由「AI 设置」控制（默认 5 分钟）。
-  if (path === '/ai/generate' || path === '/ai/chat') return 330_000;
+  // AI 请求：跟随「AI 设置 → 请求超时」；正文已拆成多次请求，每次只生成一段。
+  if (path === '/ai/generate' || path === '/ai/chat') return (aiRequestBudgetMs ?? 300_000) + 30_000;
+  // 编辑器「AI 生成正文」与助手写作任务都走 /ai/write/stream：服务端一次跑完
+  // 分段写正文、按最终正文配图与落库，比逐段向前端接力更可靠。
+  if (path === '/ai/write' || path === '/ai/write/stream') return 780_000;
+  // 生图测试：服务端按「生图超时」配置（最多 600 秒）自行收尾，前端只做兜底。
+  if (path === '/ai/test-image') return 630_000;
+  // 文章配图 / 封面：按最终正文最多生成 3 张，给足生图超时余量。
+  if (path === '/ai/article-image') return 660_000;
   // 手动执行定时任务：正文 6 分钟 + 封面 3 分钟 + 推送。
   if (/^\/automation\/\d+\/run$/.test(path)) return 660_000;
   return DEFAULT_TIMEOUT_MS;
 }
 
 /** 把超时归一成可读的 ApiError，避免界面一直转圈。 */
-function timeoutError(ms: number): ApiError {
+function timeoutError(ms: number, path = ''): ApiError {
   const seconds = Math.round(ms / 1000);
+  if (path.startsWith('/ai/')) {
+    return new ApiError(
+      0,
+      'TIMEOUT',
+      `AI 请求超时（已等待 ${seconds} 秒），请稍后重试；持续超时可在「AI 设置」里调大请求超时或换用更快的模型`,
+    );
+  }
   return new ApiError(0, 'TIMEOUT', `请求超时（已等待 ${seconds} 秒），请稍后重试`);
 }
 
@@ -105,6 +136,11 @@ export function setUnauthorizedHandler(handler: ((error: ApiError) => void) | nu
   unauthorizedHandler = handler;
 }
 
+/** 供不走 request() 的调用(如 SSE 流)在收到 401 时同样通知 AuthProvider。 */
+export function notifyUnauthorized(error: ApiError): void {
+  if (error.status === 401) unauthorizedHandler?.(error);
+}
+
 /** Endpoints where a 401 is an expected answer, not a lost session. */
 const AUTH_PROBES = new Set(['/auth/me', '/auth/login']);
 
@@ -131,7 +167,7 @@ async function request<T>(
     });
     text = await res.text();
   } catch (err) {
-    if (controller.signal.aborted) throw timeoutError(timeoutMs);
+    if (controller.signal.aborted) throw timeoutError(timeoutMs, path);
     throw err instanceof Error
       ? new ApiError(0, 'NETWORK_ERROR', err.message || '网络请求失败')
       : new ApiError(0, 'NETWORK_ERROR', '网络请求失败');

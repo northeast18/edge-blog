@@ -16,6 +16,8 @@
 --   * migrations/0012_automation_cover_describe.sql
 --   * migrations/0013_wechat_article_type.sql
 --   * migrations/0014_automation_times_of_day.sql
+--   * migrations/0015_automation_workflow.sql
+--   * migrations/0016_drop_audit_log.sql
 --   * seed/seed.sql
 --
 -- Regenerate with: npm run db:bundle
@@ -675,6 +677,44 @@ ALTER TABLE automation_tasks
   ADD COLUMN times_of_day TEXT NOT NULL DEFAULT '[]';
 
 -- ---------------------------------------------------------------------------
+-- migrations/0015_automation_workflow.sql
+-- ---------------------------------------------------------------------------
+
+-- ============================================================================
+-- Edge Blog — migration 0015
+--   * automation_tasks.workflow_json —— 定时发文的工作流节点（JSON 数组）
+--   * automation_runs.steps_json     —— 本次执行每个节点的结果
+--
+-- 设计说明：
+--   * `workflow_json` 默认 '[]'：老任务按任务级字段（prompt / cover_mode /
+--     publish_mode / wechat_push）在读取时推导等价流程，不需要手工重建；一旦在
+--     工作流编辑器里保存，就写入显式节点数组。
+--   * `steps_json` 只保留最近一次运行记录（执行完删除同一任务的旧记录），
+--     所以不需要额外的历史表。
+--   * 纯 `ALTER TABLE ADD COLUMN`，不重建表（避免 0009 那种级联删除）。
+-- ============================================================================
+
+ALTER TABLE automation_tasks
+  ADD COLUMN workflow_json TEXT NOT NULL DEFAULT '[]';
+
+ALTER TABLE automation_runs
+  ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]';
+
+-- ---------------------------------------------------------------------------
+-- migrations/0016_drop_audit_log.sql
+-- ---------------------------------------------------------------------------
+
+-- ============================================================================
+-- Edge Blog — migration 0016
+--   移除后台「审计日志」：删掉 audit_log 表及其索引。
+--   登录限流用的 login_attempts 与本表无关，保留。
+-- ============================================================================
+
+DROP INDEX IF EXISTS idx_audit_log_created;
+DROP INDEX IF EXISTS idx_audit_log_action;
+DROP TABLE IF EXISTS audit_log;
+
+-- ---------------------------------------------------------------------------
 -- seed/seed.sql
 -- ---------------------------------------------------------------------------
 
@@ -797,7 +837,6 @@ INSERT OR REPLACE INTO settings (key, value_json) VALUES
 
 ('navigation', json('[
   { "id": "nav-home",    "label": "首页", "href": "/",        "external": false, "newTab": false },
-  { "id": "nav-posts",   "label": "文章", "href": "/posts",   "external": false, "newTab": false },
   { "id": "nav-columns", "label": "专栏", "href": "/columns", "external": false, "newTab": false },
   { "id": "nav-archive", "label": "归档", "href": "/archive", "external": false, "newTab": false },
   { "id": "nav-tags",    "label": "标签", "href": "/tags",    "external": false, "newTab": false },

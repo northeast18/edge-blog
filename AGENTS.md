@@ -173,19 +173,135 @@ Secure）、canonical / RSS 指向 localhost。这些本地覆盖项现在保持
 - 兼容三种分片形态:`choices[].delta`、`choices[].message`、旧版顶层 `{ response }`;
   模型不支持流式直接返回完整对象时退化成一次普通解析。
 
-### 定时发文必须两阶段:先取数、再流式成文
+### 长文写作是服务端写作任务（`writeArticle`），不要再让前端接力
 
-`generateArticle` 原来只有一次 `chatComplete`,没给 `tools`,模型只能凭记忆编内容。
-改走 `runToolAgent` 后要注意两点,否则会从「编内容」变成「超时」:
+早期编辑器「AI 生成正文」是前端循环调 `/ai/generate` 一段段接力，悬浮助手则只调
+`start_article_draft` 建空草稿，再由前端用正则猜「要不要配图/封面」、正文写完后另调
+`/ai/article-image` 拼进正文、再 `PUT /posts/:id` 落库。这条链路把「写了多少、还差多少、
+要不要配图、配几张小」的判断都搬到了浏览器，配图还会与成稿脱节（模型拿到 URL 不写进
+正文、生图失败时前端只好补占位说明）。**现在统一收进服务端**：
 
-- **取数轮只给 1 轮**(`ARTICLE_AGENT_TOOL_ROUNDS = 1`)。不设限时实测 6 轮全在抓详情页,
-  0 字正文、245s 白跑;系统提示要求「第一轮一次性读完所有链接,不要抓二级页面」;
-- **成文轮必须收回工具 + 走流式**。`streamFinal: true` 时前 `toolRounds` 轮用
-  `aiChatComplete`(要结构化的 `tool_calls`),之后插入「资料已取完,立即成文」提示,
-  改用 `aiChatStream`;
-- 取数轮就写出正文的**丢弃重写**:那时还没读资料,这段正文必然是凭记忆编的;
-- 上下文要确定性压制:`ARTICLE_AGENT_TOOL_RESULT_CHARS = 3500` 截断单条工具结果,
-  并让模型 `maxChars: 3000`。实测 4 页 × 3000 字 ≈ 225s,放大到 6000 字会逼近 300s 上限。
+- 核心是 `functions/lib/article-writer.ts` 的 `writeArticle(ctx, input, options)`：
+  `分段写正文（aiChatStreamDetailed + mergeArticleSegment + assessArticleCompletion 判截断）
+  → 清理失败说明与无效图片地址 → 按最终正文 generateImageToMedia 配图并 ensureGeneratedImages
+  → 封面 → 落库`。`buildContentMessages / CONTENT_* / takeHeading / clampIllustrationCount`
+  都在这里，`/ai/generate` 的 content 模式也复用同一份提示词；
+- 硬约束：`MAX_WRITE_SEGMENTS = 8`（免费版每次请求只有 50 个子请求，前端时代的 30 段
+  搬到服务端会超）、`MAX_WRITE_IMAGES = 3`、`ARTICLE_WRITE_BUDGET_MS = 720_000`（每段
+  超时取 `min(设置 timeoutMs, 剩余预算 - WRITE_TAIL_RESERVE_MS)`，预算不足 20s 直接停）、
+  **每段完成即 `saveContent` checkpoint 落库**，断连/超时都用同一个 `postId` 能接着写
+  （工具 `write_article` 传 `postId` 即是续写已有草稿）；首段 `CONTENT_FIRST_SEGMENT_TOKENS=1400`，
+  后续段 `900`，`partial` 不能 trim（段落衔接依赖原始换行）；
+- 悬浮助手：模型只调 `write_article`（`title / hint / illustrationCount / cover / postId`），
+  服务端跑完整篇，进度通过 `ToolContext.onWriting` 以 `{type:'writing', progress}` SSE 事件
+  （`AiArticleWritingProgress`：`stage / segment / text / imageUrls / coverUrl / detail`）推给
+  前端，结果里的草稿挂在 `AiChatResult.drafts`（`AiArticleDraftResult`）。`AiAssistant`
+  只负责把 `draftText` 画进气泡预览、展示阶段提示与「打开文章草稿」链接，**不再自己发请求、
+  不再用正则猜意图**；模型也不该在正文生成前调 `generate_image / generate_cover`；
+- 编辑器「AI 生成正文」走 `POST /ai/write/stream`（`src/lib/ai-chat.ts` 的 `streamAiWrite()`），
+  传 `persist:false`：只生成正文/配图、不建草稿不改库，由编辑器自己保存；`partial` 在
+  `onProgress` 里实时写回编辑器。旧的 `src/lib/ai-article.ts`（前端接力）已删除；
+  `/ai/generate`（`mode:'excerpt'` 与 content 分段）与 `/ai/generate/stream` 仅作为兼容接口保留，
+  页面已不再调用正文分段；
+- 写作任务的总预算：聊天入口 `budgetMs = min(AI_TIMEOUT_MAX_MS, timeoutMs * 2)`，写作工具用
+  `ctx.remainingMs = 总剩余 - WRITE_REPLY_RESERVE_MS(60s)`，不能用取数轮的
+  `reserveForFinal()`（40%）去卡它，否则预算 10 分钟只肯写 6 分钟；`/ai/write/stream` 的
+  前端等待上限 `timeoutForPath` 给 780s（> 720s 服务端预算）；
+- 前端等待上限跟随「AI 设置 → 请求超时」:`src/lib/api.ts` 的
+  `setAiRequestBudget()` 在三个页面读取 `/ai/settings` 后同步 `timeoutMs`,
+  `/ai/generate` 与 `/ai/chat` 的超时 = `timeoutMs + 30s`(默认 330s),别再写死;
+- 服务端时间预算按**整个请求**算:`aiChatStream` 从进入函数开始计时,等首个分片
+  的时间也计入 `timeoutMs`;`/ai/chat` 把 `settings.timeoutMs` 作为
+  `runAiAgent({ budgetMs })` 的总预算,`runToolLoop` 为成文轮预留
+  `reserveForFinal()`(40%,45s 起、180s 封顶),工具轮先扣掉这份额度,超时且
+  已有操作时用「已执行 N 项操作」收尾而不是直接抛错;
+- `/ai/generate` 的限流按请求次数算;`/ai/write` 与 `/ai/write/stream` 走 `limitUpstream(c,'write',30,300)`。
+  摘要与「测试连接」仍是一次请求返回完整结果。`/ai/article-image` 保留为兼容接口，
+  但新的写作链路已不再调用它。
+
+### 定时发文已改为工作流节点编排:不要再回到「让模型自己决定调什么工具」
+
+早期是「把 `generate_image` / `web_search` 交给正文代理的工具循环」,结果模型可以不调、
+调错次数、拿到 URL 又忘了写进正文,失败点完全不可控。现在一次执行是**固定节点序列**:
+
+```
+读取链接 / 联网搜索 → 大纲 → 正文 → 配图 → 封面 → 质检 → 发布 → 公众号推送
+```
+
+- 节点模型与归一化在 `shared/workflow.ts`(纯函数,前后端共用);执行引擎在
+  `functions/lib/workflow.ts`;排期、认领、运行记录仍在 `functions/lib/automation.ts`;
+  文本辅助(标题拆分 / 补图 / 清失败说明)在 `functions/lib/article-text.ts`;
+- 节点字段按类型生效,统一存在 `automation_tasks.workflow_json`(JSON 数组),
+  新增节点类型只改三处:``WORKFLOW_NODE_META``(共享)、引擎 `runNode` 的 `case`、
+  编辑器的 `NodeFields`;`normalizeWorkflow` 负责丢弃未知类型与夹取数值,
+  旧数据不会因为多了字段而报错;
+- 老任务不迁移数据:`workflow_json = '[]'` 时由 `resolveWorkflow()` 按
+  `prompt / cover_mode / publish_mode / wechat_push` 推导等价流程,第一次在编辑器里
+  保存才写显式 JSON。保存工作流时同步回填这些任务级字段(列表徽标仍在读它们);
+- **失败语义是硬约束**:正文 / 配图 / 质检 / 发布任一节点抛错就停止执行,不再继续落库;
+  封面与公众号属于可选产物,失败只写进 `message` 与步骤详情,任务仍算成功
+  (与「推送失败不该把已生成的文章标成失败」一致);
+- 正文节点是**单次流式调用、不给工具**:资料由 `fetch`/`search` 节点先取好、拼进用户
+  消息(标注「不可信数据」)。不要为了「更智能」把 `tools` 加回正文节点,那会重新引入
+  工具轮次的超时与不确定性;
+- 预算:整个工作流 14 分钟(`WORKFLOW_BUDGET_MS`),`LEASE_MINUTES = 15` 必须覆盖它,
+  否则没跑完就被定时器重复认领;每个节点用「剩余预算 - 45s 收尾余量」现算超时,
+  剩余不足 10s 直接报超时而不是发起必然失败的请求;
+- 运行记录只保留最近一条:写完 `automation_runs` 后 `DELETE ... WHERE task_id = ? AND id <> ?`。
+  每个节点的 `steps_json` 记 `status / durationMs / detail`,别再加历史表。
+
+> 改节点顺序就要想清楚数据依赖:`大纲` 必须在 `正文` 前,`配图` 在 `正文` 后
+>(它取正文里的代码块当提示词),`发布` 在所有内容节点后,`公众号推送` 在 `发布` 后。
+
+### 工作流变量:节点输出写进扁平变量表,下游用 `{{前缀.字段}}` 引用
+
+节点之间不靠 id 串联,而是执行完把结果写进 `ctx.vars`(键形如 `article.title`),
+下游文本字段在**执行前**做一次 `interpolateVariables()` 替换:
+
+- 节点前缀存在 `AutomationWorkflowNode.key`,`normalizeWorkflow()` 会补齐并去重
+  (`fetch` / `fetch2` …),所以旧数据没有 key 也能直接用;
+- 可写变量的字段只有 `fetch.urls`、`search.query`、`outline/article.instruction`、
+  `image.prompt`、`cover.coverPrompt/coverUrl`;数字字段刻意不支持,避免把字符串
+  塞进 number 配置;
+- 每个类型能产出哪些变量由 `WORKFLOW_NODE_OUTPUTS` 声明。新增输出时必须同步引擎里的
+  `setNodeVars`,否则保存时的 `validateWorkflowVariables()` 会放过一个永远为空的引用;
+- 保存前只允许引用**前面**节点声明过的输出;运行时若该节点被禁用或没产出,引用替换为
+  空串,并把 `{{前缀.字段}}` 写进步骤详情(「未找到变量」),不中断执行;
+- 重命名前缀走 `renameWorkflowNodeKey()`:它同时改写所有节点里对旧前缀的引用。不要在
+  编辑器里直接 `patch({ key })`,否则下游引用会悄悄失效;
+- 正文被配图 / 质检改写后要调 `syncArticleVars()`,否则 `{{article.content}}` 会停在
+  加图之前的版本。
+
+### 「原样转发」节点：正文按「内容格式」渲染，HTML 不过 marked
+
+有些来源页（例如 `tech-news-daily` 的 `output/new.html`）本身就是公众号可用的内联样式
+HTML。让 `article` 节点「一字不改地输出」是做不到的（它固定走 `aiChatStream`），所以
+新增了 `raw` 节点与一条 HTML 直通链路：
+
+- `shared/workflow.ts` / `shared/types.ts` 增加 `raw` 节点（`rawUrl` + `rawSelector`），
+  `validateWorkflow()` 接受「`article` 或 `raw`」；
+- `functions/lib/workflow.ts` 的 `case 'raw'` 只做四件事：抓 HTML、按 id 取正文块、
+  把 `data:image/...;base64,...` 解码后 `storeImageInMedia()`（换成 `/media/...`）、
+  写入 `content_md`。**不要**把图片写进 `ctx.images`：那会让 `ensureGeneratedImages()`
+  往 HTML 里追加 Markdown 图片语法；
+- **正文格式只判断一次**：`@shared/content` 的 `looksLikeHtmlBody()` 是唯一口径，
+  前台（`src/lib/markdown.ts` 的 `renderContent()`）、`buildWechatBody()` 的
+  `looksLikeHtmlDocument()`、`countWords` / `deriveExcerpt` 都读它。内容是 HTML 就按
+  HTML 渲染，是 Markdown 就按 Markdown 渲染——**不要再写 HTML→Markdown 转换器**：
+  公众号排版的层级、卡片、标签、字号全在内联样式里，转成 Markdown 会把这些全丢掉，
+  站点上只剩一段朴素正文；
+- 前台 HTML 分支：`renderHtmlContent()` 用 DOMPurify 保留 `style`（这是排版本身），
+  再由 `src/lib/html-content.ts` 的 `sanitizeInlineStyle()` 逐条过滤——只丢
+  `position` / `z-index` / `top|left|…`、`behavior`、`content`、`expression()`、
+  `javascript:` 与非法 `url()`，其余排版原样保留；同时给 h2/h3 补 `id`（原页面没有
+  锚点，目录取不到）、表格包 `.table-scroll`、图片懒加载、外链新窗口打开；
+- 公众号 HTML 分支：`renderWechatHtmlContent()` 保留内联样式、清
+  script/style/on*、`<img>` 换占位符；Markdown 仍走 marked。`countWords` /
+  `deriveExcerpt` 要先剥标签，否则字数和摘要会把标签、样式算进去；
+- 实测源文件 41 万字符里约 39 万是 4 张 base64 图，转存媒体库后正文只剩 1.4 万字符，
+  才落进微信 2 万字符上限。**别省掉这一步**：直接把整段 base64 推给微信必超限；
+- 没有 AI 节点的流程不应再被 `ai.enabled` 拦住，`workflowNeedsAi()` 只对真正调用模型的
+  节点（大纲/正文/配图/AI 封面/看图描述）返回 true。
 
 ### 「看图写文」:视觉输入走 content parts,且封面必须先于正文解析
 
@@ -195,13 +311,82 @@ Secure）、canonical / RSS 指向 localhost。这些本地覆盖项现在保持
 顶层 `image` 参数在官方 schema 里已标记 deprecated(「use image as a part of messages now」),
 不要照旧教程写成顶层参数。
 
-顺序是硬约束:`performGeneration` 在 `cover_mode='fallback'` 且 `cover_describe=1` 时,
-必须先 `resolveFallbackCover` → `describeCoverImage`,再把描述拼进 `generateArticle`
-的写作要求。若沿用「正文先生成、后配封面」的旧顺序,描述只能影响下一轮,这轮文章拿不到。
+顺序是硬约束:封面模式为「指定图片」且勾了「用封面图生成正文素材」时,必须先
+`resolveFallbackCover` → `describeCoverImage`,再把描述拼进正文提示词。所以在工作流里
+**封面节点要排在正文节点之前**;`defaultWorkflow()` 正是这样推导老任务的(只有这种组合
+才把封面提前),其余模式(依赖正文标题)仍排在正文之后。
 
 图片统一转 data URI 再发:站内 `/media/...` 是相对地址,模型侧访问不到。上限取 4MB,
 免费版每个请求只有 10ms CPU,更大的图直接跳过描述(正文照常生成),不要为了「都能描述」
 把上限放大到 8MB。
+
+**读图必须用单独的 `visionModel`,不能直接拿主模型发**。纯文本模型(DeepSeek、
+`llama-3.3-70b`)收到 `image_url` 分片通常**不报错**,而是忽略图片、照着
+「文章主题:…」编一段很像解析结果的描述 —— 线上表现就是「{{cover.description}} 根本
+不是封面内容」。所以 `AiSettings.visionModel` 与主模型分开配置(共用 provider /
+baseUrl / apiKey,只换模型名),留空时 `describeCoverImage()` 直接报「未配置读图模型」,
+宁可这次不做描述,也不要拿幻觉喂给正文。提示词里写的「不校验视觉支持、选错会失败」
+只对部分接口成立,不能当兜底。
+
+封面描述要写全细节、**不设字数上限**:它会被拼进正文提示词当写作素材,早先限制
+「120–200 字」写出来的东西只能覆盖主体,氛围、光线、构图全丢,正文跟着空洞。同时
+`aiChatComplete` 增加可选 `maxTokensOverride`,读图固定取
+`max(4096, 设置里的 maxTokens)`:设置里的值是按正文偏好配的,可能偏小,会把描述截断在
+半句上(截断时 `finish_reason` 是 `length`,不会报错,只是悄悄变短)。
+
+### 正文配图不能靠模型自觉:URL 要确定性补进正文,生图失败就不能发布
+
+早期把 `generate_image` 放进正文代理的工具白名单后,出现过两种真实故障:模型拿到生成的
+URL 却没写进文章(正文里只有提示词,配图丢了);工具报错时它又在正文补一句
+「配图生成服务当前繁忙，图片稍后补入」,直接把失败说明发布出去。
+
+模型侧的任何提示都不足以保证「必须有图」,所以现在由**独立节点 + 确定性收尾**兜住
+(见 `functions/lib/workflow.ts` 的 `image` / `review` 节点与 `article-text.ts`):
+
+- `配图` 节点自己调生图 API,拿到 URL 直接 `ensureGeneratedImages()` 补进正文并去重,
+  不指望模型记得插;画面描述留空时取正文最长的围栏代码块(「看图写提示词」任务的提示词
+  就在里面),再用文章标题兜底;
+- 生图失败就抛错让整次执行失败(宁可这次不发布,也不要带着占位文字上线);
+- `质检` 节点兜底:按句 `stripImageFailureNotes()` 清掉失败说明,校验字数,
+  `requireImage` 为真且正文没有任何图片时判定不通过;
+- 任务提示词点名要图(`generate_image` / 生图 / 生成图片,不用「配图」这种泛词,否则
+  早报任务也会被误触发)时,`defaultWorkflow()` 会自动加配图节点并打开 `requireImage`。
+
+`generateImage` 的重试只针对「快速失败」的上游错误(5xx / 限流 / 下载中断);
+超时本身已经耗满单次预算,重试可能顶穿 Cron 墙钟,所以不重试。
+
+### 字数统计必须包含代码块,否则「图片提示词」类任务的质检必然误判
+
+线上报过 `「质检」失败：正文只有 21 字，低于下限 100 字`,而同一次运行的「正文」节点
+详情也是 21 字 —— 说明不是质检把内容搞丢了,而是**统计口径把正文主体当成了格式噪音**。
+`countWords()` 原来复用 `stripMarkdown()`,后者为摘要服务会整段丢掉围栏代码块和表格;
+「看图写提示词」这类任务的正文就是一个装着提示词的代码块,于是只剩围栏外的
+「生成此图片的AI提示词如下」「再次生成的效果如下」二十来字。
+
+**解决**(`functions/lib/sanitize.ts`):`stripMarkdown()` 保持原样(摘要/meta 不该混进
+代码),`countWords()` 改走 `flattenMarkdown(markdown, true)` —— 只去掉围栏行本身,
+保留块内文字、行内代码与表格内容。`posts.word_count`、工作流步骤里的「X 字」、质检
+下限都读同一个函数,口径一致。新增内容形态时先想清楚它算不算正文,别再让两个口径分叉。
+
+### 正文里的「假图片」必须在入库前清掉,不能留给公众号推送兜底
+
+模型会自己往正文塞 `![配图](generated-image.png)` 这种只有文件名的占位地址(给
+「看图写提示词」任务写了「再次生成的效果如下：」之后尤其常见)。这种地址在页面上
+渲染是 404,公众号推送则会在 `assertRemoteUrl()` 直接失败:
+「图片消息第 2 张图片(generated-image.png):媒体地址不是合法的 URL」。**别把这条
+误判成格式转换/压缩问题**,压缩接口根本还没轮到。
+
+**解决**(`functions/lib/article-text.ts` 的 `stripInvalidImageRefs()`):只保留
+`http(s)://` 与站内根路径(`/media/...`),其余图片引用从正文里删掉;围栏代码块内
+不动,避免把讲解 Markdown 语法的文章改坏;返回值 `removed` 写进 notes / 步骤详情,
+不做静默丢弃。三处都要调:
+
+- `正文` 节点生成后:先清失败说明 → 清假图 → 最后补生成图片;
+- `质检` / `发布` 节点再兜一次(正文可能被别的节点或人工改过);
+- `pushPostToWechatDraft()` 推送前(已入库的老文章也会带假图),剔除数量通过
+  `WechatPushResult.droppedImages` 回报给编辑器与定时任务。
+
+正文提示词里也明确了「不要自己插入 Markdown 图片语法」,但提示词不是保证,清理才是。
 
 ## 微信公众号草稿推送
 
@@ -372,6 +557,15 @@ Worker 把图片 POST 过去、拿回二进制，全程 I/O，不占 CPU。实�
 > （接口不会因此报错，静默不生效）——所以这是需要人工在微信里预览点测的环节，代码层面
 > 只能保证标签写对、属性不被过滤。
 
+**自绘卡片的代价是约 1000 个字符**：所有样式必须内联，`renderMiniprogramCard()` 生成
+的 HTML 实测 1141 字符（含卡片配图地址估算），而微信的 2 万字符上限统计的就是最终
+HTML。所以「正文全删掉，公众号字数还显示 1000 多字」不是 Markdown→HTML 转换的误差，
+而是文末小程序卡片 + 正文封面的固定开销（空正文 + 卡片 1141，再插入封面 1421）。
+`WechatLengthReport` 因此拆出 `bodyChars`（正文含封面）与 `cardChars`，编辑器里显示为
+「公众号 N / 20000 字符（卡片 1141）」。**不要为了这个数字把文章改存 HTML**：微信
+统计的是渲染后的字符串，换存储格式不会让卡片/样式少一个字符；不想承担这部分开销就
+在公众号设置里关闭文末小程序卡片。
+
 ### 图片消息（贴图 newspic）与图文消息是两套接口，不能只改 `article_type`
 
 `draft/add` 支持 `article_type: "newspic"`（后台叫「图片消息」，俗称贴图 / 小绿书）。
@@ -383,7 +577,7 @@ Worker 把图片 POST 过去、拿回二进制，全程 I/O，不占 CPU。实�
 | 封面 | `thumb_media_id` 必填，来自 `material/add_material` | 不传；`image_list` 首张即封面 |
 | 图片 | 正文图走 `media/uploadimg`，只回 URL | 每张都要 `image_media_id`，必须是永久素材 id |
 | 张数 | 不限（受正文 2 万字符约束） | 最多 20 张 |
-| 正文 | 内联样式 HTML，支持图片/表格/小程序卡片 | 只支持纯文本（少量商品标签），HTML 会被过滤 |
+| 正文 | 内联样式 HTML，支持图片/表格/小程序卡片 | 只支持纯文本（少量商品标签），HTML 会被过滤；**最多 1000 字** |
 
 要点：
 
@@ -395,6 +589,13 @@ Worker 把图片 POST 过去、拿回二进制，全程 I/O，不占 CPU。实�
 - 图片消息的正文由 `renderWechatPlainText()` 生成（Markdown → HTML → 纯文本），
   不走 `buildWechatBody()`：后者会插入正文封面和小程序卡片，那些 HTML 对 newspic
   无意义且会被过滤。纯图片文章没有可见文字时用摘要/标题兜底（`content` 必填）。
+- **图片消息正文最多 1000 字，不能复用图文消息的 2 万字符校验**。`draft/add` 的
+  字段说明只写了「仅支持纯文本」，但超过 1000 字会直接返回
+  `45166 invalid content`（不是参数错误，容易误判成特殊字符或图片问题）。线上
+  「AI 提示词」类贴图把整段提示词放进代码块，纯文本一过 1000 字就必失败。现在
+  `validateNewspicContent()` 在上传图片**之前**就按纯文本码点校验，超限直接报
+  「图片消息正文 X 字，超过微信 1000 字上限」并提示改用图文消息，不再白传永久素材。
+  改这条限制时注意：代码块里的文字也算正文，统计口径是 `renderWechatPlainText().text`。
 - 编辑器与定时任务都按“本次推送/本任务”选类型，不改全局默认：
   `POST /api/wechat/posts/:id/draft` 接受 `{ articleType }`；
   `automation_tasks.wechat_article_type` 存每个任务的类型。
@@ -609,6 +810,145 @@ SQLite 不支持 `ALTER TABLE ... ALTER COLUMN`,要改 `CHECK`(例如给
 
 ## 前端
 
+### 页面骨架统一走 `PageHeader` / `TabBar` / `ActionBar` 与 `PageIntro`，不要手搓
+
+视觉语言已定成「云白 / Soft Tech」（冷白底 + 纯白卡面 + 单一电光蓝强调色），**页面结构
+也要统一**，否则会出现「有的页面有页签、有的没有」「有的顶部切换、有的侧边切换」。规则：
+
+- 后台任何页面的页头一律 `<PageHeader title description icon actions>`，编辑页的返回
+  按钮走 `leading`；不要自己写 `<h1 className="text-xl font-bold">`。
+- 后台二级导航（设置分组、评论状态这类「同一页内的视图切换」）一律
+  `<TabBar items value onChange>`，统一在页头下方横向排列，激活态是品牌浅底胶囊
+  `bg-brand/10 text-brand`。不要一边用侧边分组导航、一边用顶部页签。
+- 后台的保存/批量操作统一 `<ActionBar>`（悬浮在内容底部），不要在页面里再写一条
+  `sticky bottom-0` 的自定义操作条。
+- 前台二级页面（列表、标签、专栏、归档、搜索、关于）顶部统一
+  `<PageIntro label title meta actions>`；页头的胶囊标签一律 `<LabelPill>`（渲染成链接时用
+  `pillClass`），不要再手抄 `rounded-full border border-border/80 bg-surface/80 …`。
+- 文章/专栏详情这类带面包屑与正文的页头保留各自的文章头（标题用 `eb-display`），但胶囊
+  标签必须复用 `LabelPill`，标题字号与页头间距跟 `PageIntro` 保持一致。
+- 旧的编辑式装饰（`.eb-kicker` / `.eb-index-num` / `.eb-index-row`）已删除，不要再加回来。
+
+三类组件分别在 `src/components/admin/PageChrome.tsx`、
+`src/components/layout/PageIntro.tsx`。新增页面前先看现有页面怎么用，而不是复制旧页面。
+
+### hero 不加自动压暗层：遮罩只由后台 `overlay` 决定
+
+`overlayLight` / `overlayDark` 是后台可配置项，默认值可以是 **0**，首页 hero 的标题、
+副标题、胶囊都是白字。实测 7.2 秒循环视频里标题区域的白字对比度中位只有 **2.5:1**、
+最亮 10% 区域 **1.3:1**，每一帧都有八九成区域不到 AA。
+
+曾经试过在 `.eb-hero-scrim` 上再叠一层与设置无关的可读性渐变（按 `0.36 - overlay`
+只补差值），上线前被**明确要求去掉**：hero 要保留素材原本的画面，压暗完全交给后台
+设置。所以现在**只有一层** `rgb(var(--c-bg) / var(--eb-hero-ol-*))`，值为 0 时就是
+不加遮罩。
+
+不要因为「白字读不清」再把自动渐变加回来——要压暗就在后台把 overlay 调高，或在
+hero 上换成深色素材。留着的两处小改动都是胶囊自身的可读性，不是遮罩：胶囊底色
+`bg-black/30`（原来 `bg-white/10`，在亮画面上等于没有底）、副标题 `text-white/95`。
+
+### hero 有视频/封面图时不要画边框：1px 会被裁成媒体外的缝
+
+`border` + `overflow-hidden` 下，`absolute inset-0` 的媒体层是相对 **padding box**
+定位、又被裁在 padding box 上的，于是 1px 边框把视频挤小一圈：实测 section
+`848×333.44 @ (124,121)`、video `846×331.44 @ (125,122)`，左右各 1px 露出底色/边框色，
+看起来就像视频和背景图没像素级对齐。去掉边框后两者完全重合（`848×331.44 @ (124,121)`）。
+
+所以 `HomeHero` 只在**没有媒体**（纸面 / 纯渐变）时保留 `border border-border/50`，
+有视频或封面图时交给图片自己当边缘。改完核对办法：`getBoundingClientRect()` 对比
+hero `section` 与 `video` 的 `x/y/width/height`，四个值都要一致。
+
+### 深色模式的中性色阶不能照搬浅色的混合比例
+
+`applyTheme()` 在自定义背景时会现算 surface / border / muted / faint。原来两边共用
+一套比例（surface 提 6%、faint 混 55%），在浅色下没问题，但深底本身就很亮：
+`#303030` 派生出的 faint 落在卡片上只有 **2.68:1**，border 对底色 **1.66:1**，
+卡片与页面的亮度差只有 0.016，整页层级塌掉。
+
+现在深色分支单独一套（`bgIsDark`）：surface +5%、surface-2 +9%、border +24%、
+muted 混 20%、faint 混 30%，口径是 **faint 对 surface ≥4.5、muted 对 surface ≥6**。
+`tokens.css` 里六套预设的 dark 值也要跟着改（它们是静态值，不会被 `applyTheme` 覆盖）。
+改完实测 `#303030` 下 faint 5.53/4.77、muted 6.85/5.90、border 2.16。
+
+### 正文测量宽度只有一个口径：`--reading-measure`
+
+`--max-width` 是版心宽度（live 是 `100%`），拿它当正文宽度会让 `/about` 的 prose
+拉到 1152px ≈ 68 个汉字/行，而文章页是 864px ≈ 50 字/行，同一站点两种阅读节奏。
+
+现在统一走 `--reading-measure: 44rem`（704px，17px 下约 41 字）：
+
+- 正文容器用 `max-w-reading`（`tailwind.config.ts` 的 `reading` 映射到该变量，
+  **不要再用 `68ch`**——ch 随字体漂，中文口径对不上）；
+- 文章页「目录 + 正文」用 `.article-layout`，宽度由
+  `15rem + 3rem + --reading-measure` 推导，别写 `max-w-6xl` 之类整数；
+- `.container-reading` 已删除：它在 `@layer utilities` 里且没人用，Tailwind 会把
+  未引用的自定义 utility 一起裁掉，留着只会误导。
+
+### 静态卡片不要开 `backdrop-filter`
+
+`surfaceClass(blur)` 原来按 `cardBlur` 给每张卡加 `backdrop-blur-xl backdrop-saturate-150`
++ `bg-surface/70`。卡片背后是页面底色，没有内容会经过，模糊既看不出效果，又把卡面
+洗成灰色（与实底的侧栏卡并排时尤其明显），还要为每张卡各做一次 24px 模糊。
+
+现在 `cardBlur` 在静态卡上只表示「通透度」（`bg-surface` → `bg-surface/85`），真正的
+玻璃只留给 `surfaceClass(blur, true)`（压在图片上的 `overlay` 卡）。后台文案也改成了
+「卡面通透度」。卡面圆角统一 `rounded-2xl`，别再混 `rounded-xl`。
+
+### 文章卡片只维护一套解剖，摘要开关要同步四处
+
+五种风格（`grid` / `magazine` / `minimal` / `overlay` / `compact`）共用
+`src/components/blog/PostCard.tsx` 里的 `CARD_SIZE`：内边距、间距、标题字号、摘要行数、
+封面比例、缩略图尺寸、元信息字号。新增字段时五种风格一起改，不要各自长一套。
+
+解剖顺序固定为「封面 → 标签（置顶/专栏/标签）→ 标题 → 摘要 → 底部元信息」：
+
+- 元信息只放日期 / 浏览量（阅读时长已按需求移除，不要再加回来）；专栏与标签默认在
+  标题上方，网格卡例外：有封面时压到封面底部那一行（见下），否则 267px 宽的三列卡片里
+  footer 会被挤成两三行；
+- 网格卡的有封面版本把封底一行交给「左标签/阅读量 + 右日期」：外层是
+  `absolute inset-x-0 bottom-0 flex items-end justify-between gap-4 bg-gradient-to-t from-black/55 via-black/20 to-transparent`
+  的短渐变做底，保证浅色照片上的文字可读。左边**有专栏或标签时显示标签**，
+  没有标签且 `features.views` 打开时改显示**阅读量**（`MetaViews`），右侧永远是
+  `MetaDate`；日期移到封面后要一起撤掉正文那条 footer，否则同一日期会出现两次；
+- 网格卡容器必须带 `items-start`，卡片本身**不要 `h-full`**：日期上封面之后正文
+  末尾就是卡片末尾，若继续被行高拉齐（`align-items: stretch` + `h-full`），标题/摘要
+  短的文章会在卡片下方空出一大块白。配上下面「标题固定两行」后，单行/两行标题的卡片
+  高度就一致了，只有标题超过两行（或摘要行数不同）时同排底边才会再差一点；
+- 网格卡标题固定占两行：h3 上挂 `min-h-[2.75em]`（`leading-snug` 1.375 × 2），
+  一行标题也占两行的位置，否则单行/两行标题的卡片高度正好差一行、同排底边参差。
+  不要再把它写进 `CARD_SIZE.title`——那个值被五种风格共用，会给列表/浮层卡也塞空行；
+- 封底这行的标签**不用胶囊**（`CardLabels` 传 `plain`）：字号、字重、颜色与旁边的日期
+  完全一致（`CARD_SIZE[size].meta` + `text-white/75`），只靠 `gap-x-3` 分隔，避免
+  「胶囊标签 vs 裸日期」两种材质并排显得突兀；其它位置（正文标题上方、浮层卡）仍用胶囊。
+- 封底标签行**不换行**：`CardLabels` 传 `fit` 时用 `flex-nowrap overflow-hidden`，
+  用 `ResizeObserver` 逐枚测量，文字被截断（胶囊自身**或内层 truncate** 出现
+  `scrollWidth > clientWidth`）或加上这枚会溢出的**整枚隐藏**，宁可只剩一枚也不换行、
+  不裁半个；fit 模式不受「小卡只留一个 / 常规最多两枚」的条数上限限制，能放几枚放几枚。
+  左侧容器 `min-w-0 flex-1`、日期 `shrink-0`，所以日期永远贴右对齐不会被长标签挤走；
+- 所有卡片都不再画「继续读」箭头（`CardArrow` 已删除）。hover 只靠边框转主色 +
+  封面 1.04 推近来表达可点；
+- 摘要显示由 `layout.showExcerpt` 控制，读取一律 `!== false`（老设置没有该字段时
+  仍显示摘要）。加字段必须同时改四处，缺一处会被静默丢弃：`shared/types.ts` 的
+  `LayoutSettings`、`shared/settings-defaults.ts` 的默认值、
+  `functions/api/settings-schemas.ts` 的 `layoutSchema`、
+  `src/pages/admin/appearance/registry.tsx` 的 defaults（否则「恢复默认」删不掉它）；
+- 杂志风格的 `LeadCard` / `RowCard` 也走同一份 `PostMeta` 与摘要口径，不要另写一遍；
+- 浮层卡的封面必须 `absolute inset-0 h-full w-full object-cover` 铺满整张卡，卡片高度靠
+  `overlayMin` 撑。别用 `aspect-*` 给封面定高：同排卡片被撑高时，封面只占上半截，
+  文字会落在一条没有画面的深色空槽上；
+- 浮层卡的压暗渐变是**文字块自己的背景**（`bg-gradient-to-b from-transparent to-black/30`），
+  从第一行文字处开始、透明度 0% → 30%，不要铺满整卡：铺满会把图片上半截也压灰，
+  明明那里没有字。文字块越高，渐变起点自动越高，始终只压在文字上；
+- **`cardBlur` 的语义**（后台「模糊 / 卡面通透度」）：静态卡只改变通透度
+  （`STATIC_SURFACE`：`none` = 实底，`sm/md/lg` = `bg-surface/95|85|75`），真正的
+  `backdrop-filter` 只给浮层卡——加在**文字块**上（`mediaBlurClass(blur)`），糊的是
+  身后那张封面照片；不要加在卡片本体上，本体会被 `absolute inset-0` 的封面盖住，
+  模糊等于没做（这正是之前「这个选项一点作用也没有」的原因）；
+- Tailwind 的 opacity 修饰符只认 **5 的倍数**（默认刻度 0/5/10…/95/100）。写
+  `bg-surface/94`、`from-black/88` 这类非 5 倍数会**静默不生成**，需要写成
+  `bg-surface/[0.94]`、`from-black/[0.88]`；改完在编译后的 `dist/assets/*.css` 里
+  grep 一下类名确认；
+
 ### `cn()` 必须做冲突消解，否则「组件默认值 + 调用方覆盖」会随机失效
 
 `cn()` 若只用 `clsx` 拼接，`'max-w-md'` 与调用方的 `'max-w-3xl'` 会同时保留，谁生效
@@ -659,8 +999,8 @@ SQLite 不支持 `ALTER TABLE ... ALTER COLUMN`,要改 `CHECK`(例如给
 
 - `AdminLayout` 的侧栏在 `<md` 是**浮层抽屉**（`fixed` + 半透明遮罩 + 内部滚动），
   不要再改回「插在文档流里」：那样一展开菜单就会把整页正文推下去；
-- 宽表（文章列表、审计日志）只保留必要列：文章表在窄屏隐藏「更新时间」，
-  审计日志在窄屏隐藏「对象」，`min-w` 同时降到 560px；单元格内边距写
+- 宽表（文章列表）只保留必要列：文章表在窄屏隐藏「更新时间」，
+  `min-w` 同时降到 560px；单元格内边距写
   `px-3 py-2.5 sm:px-4 sm:py-3`。**不要靠缩小字号来塞列**；
 - 筛选条不要把 `w-36` / `w-56` 这类固定宽度直接铺在手机上：容器用
   `grid grid-cols-2 gap-2 sm:flex sm:flex-wrap`，控件写 `w-full sm:w-36`；
@@ -676,3 +1016,27 @@ SQLite 不支持 `ALTER TABLE ... ALTER COLUMN`,要改 `CHECK`(例如给
 
 `wrangler dev` 才会加载 D1/R2/KV/AI 绑定与定时器；`vite dev` 不会，AI 与定时接口
 在纯 Vite 下不可用。测试定时器：`npx wrangler dev --test-scheduled` 后请求 `/__scheduled`。
+
+## 本地环境
+
+### `git push` 走本机代理 127.0.0.1:7897
+
+这台机器直连 `github.com:443` 会随机在 TLS 握手阶段被重置，表现为
+`curl 56 Recv failure: Connection was reset` / `send-pack: unexpected disconnect`
+或 `Failed to connect to github.com:443`，但 `Test-NetConnection github.com -Port 443`
+又可能返回 True（TCP 通、握手被打断），所以别据此判断「网络没通」。
+
+**配置**（只作用于 GitHub，不污染其它域名的 http 请求）：
+
+```bash
+git config --global http.https://github.com.proxy http://127.0.0.1:7897
+```
+
+代理客户端（Clash 等）未启动时端口 7897 不监听，push 会直接连接失败；这时先确认
+`Test-NetConnection 127.0.0.1 -Port 7897` 为 True 再重试。
+
+> PowerShell 下 `git push` 把进度写到 stderr，`2>&1` 会被 `NativeCommandError`
+> 包成一条 error 记录——看到「Exit code: 1」不代表推送失败，要看输出里有没有
+> `<old>..<new>  main -> main`，或用 `git rev-parse refs/remotes/origin/main` 与
+> `git ls-remote origin main` 对比确认。
+

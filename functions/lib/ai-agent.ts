@@ -4,22 +4,29 @@
  * Everything here runs with the admin's session (the route is admin-only), so
  * the model can create drafts, upload media and moderate comments. Tool
  * arguments are validated with zod before touching the database; destructive
- * tools are explicitly gated in the system prompt and still audited.
+ * tools are explicitly gated in the system prompt.
  */
 import { z } from 'zod';
-import type { AiChatAction, AiChatContext, AiChatMessage, AiChatResult } from '@shared/types';
+import type {
+  AiArticleDraftResult,
+  AiArticleWritingProgress,
+  AiChatAction,
+  AiChatContext,
+  AiChatMessage,
+  AiChatResult,
+  AiChatStreamEvent,
+} from '@shared/types';
 import type { Env, SessionUser } from './env';
 import { AppError } from './errors';
 import {
   aiChatComplete,
-  aiChatStream,
+  aiChatStreamDetailed,
   readAiSettings,
   type AiToolCall,
   type AiToolDefinition,
   type ChatMessage,
 } from './ai';
 import { all, first, placeholders, run } from './db';
-import { recordAudit } from './audit';
 import { getSettings } from './settings';
 import { getPostById, getPostBySlug } from './posts-repo';
 import {
@@ -50,6 +57,7 @@ import {
 } from './media-ingest';
 import { generateCoverImage } from './cover';
 import { generateImageToMedia } from './image-gen';
+import { writeArticle } from './article-writer';
 import { compressImage, prepareImageForUpload } from './image-codec';
 import { formatBytes } from './image-process';
 import { isAbortError, withTimeout } from './deadline';
@@ -60,6 +68,8 @@ const MAX_ROUNDS = 6;
 const MAX_HISTORY = 20;
 const MAX_MESSAGE_CHARS = 8000;
 const MAX_TOOL_RESULT_CHARS = 12_000;
+/** 写作任务结束后给「已完成」这类收尾回复预留的时间。 */
+const WRITE_REPLY_RESERVE_MS = 60_000;
 /** 读取网页单独设超时：页面抓取比下载媒体更容易卡住。 */
 const PAGE_FETCH_TIMEOUT_MS = 20_000;
 const PAGE_MAX_BYTES = 2 * 1024 * 1024;
@@ -77,6 +87,10 @@ interface ToolContext {
   lastUserMessage?: string;
   /** 允许调用的工具白名单;省略表示不限制。 */
   allowedTools?: Set<string>;
+  /** 写作任务的进度回调;只有 `write_article` 会用到,聊天入口把它接到 SSE。 */
+  onWriting?: (progress: AiArticleWritingProgress) => void;
+  /** 本轮还剩多少毫秒可用;写作任务据此收紧自己的预算,不把整轮拖过上限。 */
+  remainingMs?: () => number | undefined;
 }
 
 interface ToolOutcome {
@@ -84,6 +98,8 @@ interface ToolOutcome {
   summary: string;
   /** Machine-readable payload returned to the model. */
   data?: unknown;
+  /** 写作任务产出的草稿；只由 `write_article` 填充，用于回传前端。 */
+  draft?: AiArticleDraftResult;
 }
 
 interface ToolEntry {
@@ -201,7 +217,7 @@ interface FetchedPage {
 }
 
 /** 抓取公开网页并把 HTML 转成纯文本（SSRF 防护与媒体下载共用一套规则）。 */
-async function fetchReadablePage(rawUrl: string, maxChars: number): Promise<FetchedPage> {
+export async function fetchReadablePage(rawUrl: string, maxChars: number): Promise<FetchedPage> {
   const url = assertRemoteUrl(rawUrl, '网页地址');
   const timeoutMessage = '读取网页超时，请稍后重试';
 
@@ -436,6 +452,45 @@ async function searchViaMonid(apiKey: string, query: string, limit: number): Pro
   return results;
 }
 
+export interface WebSearchOutcome {
+  /** 实际生效的通道，用于给用户/模型说明来源。 */
+  source: string;
+  results: SearchResult[];
+}
+
+/**
+ * 联网搜索（Monid 优先，Cloudflare Web Search 兜底）。
+ *
+ * 工具循环与工作流的「联网搜索」节点共用这一处，避免两套通道行为不一致。
+ */
+export async function searchWeb(
+  env: Env,
+  query: string,
+  limit: number = DEFAULT_SEARCH_LIMIT,
+): Promise<WebSearchOutcome> {
+  const failures: string[] = [];
+
+  const monidKey = await resolveMonidApiKey(env);
+  if (monidKey) {
+    try {
+      return { source: 'monid', results: await searchViaMonid(monidKey, query, limit) };
+    } catch (err) {
+      failures.push(`Monid 搜索失败（${searchErrorMessage(err, '未知错误')}）`);
+    }
+  } else {
+    failures.push('未配置 Monid 搜索 Key（后台 AI 设置 → 联网搜索）');
+  }
+
+  try {
+    const results = await searchViaCloudflare(env, query, limit);
+    return { source: resolveSearchProvider(env), results };
+  } catch (err) {
+    failures.push(`Web Search API 失败（${searchErrorMessage(err, '未知错误')}）`);
+  }
+
+  throw AppError.upstream(`联网搜索失败：${failures.join('；')}`);
+}
+
 async function deleteCommentTree(env: Env, id: number): Promise<void> {
   await run(
     env,
@@ -460,6 +515,21 @@ const listPostsSchema = z.object({
 const getPostSchema = z.object({
   id: z.coerce.number().int().positive().optional(),
   slug: z.string().trim().min(1).max(200).optional(),
+});
+
+const writeArticleSchema = z.object({
+  /** 续写已有草稿时可不传；新建草稿必填。 */
+  title: z.string().trim().max(200).optional(),
+  hint: z.string().trim().max(4000).optional().default(''),
+  excerpt: z.string().trim().max(500).optional(),
+  tags: z.array(z.string().trim().min(1).max(50)).max(20).optional(),
+  coverUrl: z.string().trim().max(1000).optional(),
+  /** 已有草稿 id：在它的正文末尾接着写，并把结果写回这篇。 */
+  postId: z.coerce.number().int().positive().optional(),
+  /** 正文写完后，按最终正文自动生成并插入正文的配图数量（0–3）。 */
+  illustrationCount: z.coerce.number().int().min(0).max(3).optional(),
+  /** 正文写完后，是否按最终正文生成一张封面。 */
+  cover: z.boolean().optional(),
 });
 
 const createPostSchema = z.object({
@@ -750,15 +820,103 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
 
       const id = Number(result.meta.last_row_id);
       if (args.tags) await setPostTags(env, id, await resolveTagIds(env, args.tags));
-      await recordAudit(env, user, 'post.create', 'post', id, {
-        title: args.title,
-        status: args.status,
-        via: 'ai',
-      });
 
       return {
         summary: `创建文章《${args.title}》（${args.status === 'published' ? '已发布' : '草稿'}）`,
         data: { id, slug, title: args.title, status: args.status, url: `/posts/${slug}` },
+      };
+    },
+  ),
+
+  write_article: makeTool(
+    {
+      type: 'function',
+      function: {
+        name: 'write_article',
+        description:
+          '写一篇完整的博客文章并直接存成草稿：正文分段撰写、按最终正文自动配图、按需生成封面，全部在服务端一次完成。用户要求写文章/长文/草稿时用它，不要用 create_post 一次塞完整长文，也不要自己调用 generate_image / generate_cover 给新文章配图（配图必须基于成稿正文，由本工具负责）。新建时传 title，并用 hint 写清主题、结构、语气、字数等要求；要配图时传 illustrationCount（1–3），要封面时传 cover:true。已有草稿没写完时传 postId 可接着它已有的正文末尾继续写。只有用户已给出完整正文，或只想建一篇空文章时，才用 create_post。',
+        parameters: {
+          type: 'object',
+          properties: {
+            title: { type: 'string', description: '文章标题；续写已有草稿（传 postId）时可不传。' },
+            hint: { type: 'string', description: '写作要求 / 提纲 / 字数。' },
+            excerpt: { type: 'string', description: '可选摘要；留空会从正文自动生成。' },
+            tags: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '标签名称列表，会自动创建不存在的标签。',
+            },
+            coverUrl: { type: 'string', description: '用户已提供 / 指定的封面图 URL（可选）。' },
+            postId: {
+              type: 'number',
+              description: '已有草稿 id：传了就接着这篇草稿的正文末尾续写，不再新建。',
+            },
+            illustrationCount: {
+              type: 'number',
+              description:
+                '正文写完后自动按最终正文生成并插入正文的配图数量（0–3）。用户要求配图/插图/图文并茂时传 1–3，纯文字文章传 0 或省略。',
+            },
+            cover: {
+              type: 'boolean',
+              description: '是否在正文写完后按最终正文生成一张封面；用户要求封面/头图时传 true。',
+            },
+          },
+        },
+      },
+    },
+    writeArticleSchema,
+    async ({ env, user, onWriting, remainingMs }, args) => {
+      if (!user) throw AppError.badRequest('该操作需要登录用户身份,当前流程没有可用账号');
+      const remaining = remainingMs?.();
+      const result = await writeArticle(
+        { env, user },
+        {
+          title: args.title ?? '',
+          hint: args.hint ?? '',
+          excerpt: args.excerpt,
+          tags: args.tags,
+          coverUrl: args.coverUrl,
+          postId: args.postId ?? null,
+          illustrationCount: args.illustrationCount ?? 0,
+          cover: args.cover === true,
+        },
+        {
+          ...(onWriting ? { onProgress: onWriting } : {}),
+          ...(remaining !== undefined ? { budgetMs: remaining } : {}),
+        },
+      );
+
+      const extras = [
+        result.imageUrls.length > 0 ? `配图 ${result.imageUrls.length} 张` : '',
+        result.coverUrl ? '已生成封面' : '',
+        result.complete ? '' : '正文还没写完，可再让它接着写',
+      ].filter(Boolean);
+      const notesText = result.notes.length > 0 ? `（${result.notes.join('；')}）` : '';
+      return {
+        summary: `已写完《${result.title}》：${countWords(result.text)} 字${extras.length > 0 ? `，${extras.join('，')}` : ''}${notesText}`,
+        data: {
+          id: result.postId ?? 0,
+          slug: result.slug ?? '',
+          title: result.title,
+          words: countWords(result.text),
+          segments: result.segments,
+          complete: result.complete,
+          images: result.imageUrls.length,
+          coverUrl: result.coverUrl,
+          notes: result.notes,
+        },
+        draft: {
+          postId: result.postId ?? 0,
+          slug: result.slug ?? '',
+          title: result.title,
+          url: result.slug ? `/posts/${result.slug}` : '',
+          words: countWords(result.text),
+          segments: result.segments,
+          complete: result.complete,
+          images: result.imageUrls.length,
+          coverUrl: result.coverUrl,
+          notes: result.notes,
+        },
       };
     },
   ),
@@ -796,7 +954,7 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
       },
     },
     updatePostSchema,
-    async ({ env, user }, args) => {
+    async ({ env }, args) => {
       const existing = await requirePost(env, args.id, args.slug);
       const slug =
         args.newSlug === undefined
@@ -831,11 +989,6 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
       );
 
       if (args.tags) await setPostTags(env, existing.id, await resolveTagIds(env, args.tags));
-      await recordAudit(env, user, 'post.update', 'post', existing.id, {
-        title: args.title ?? existing.title,
-        status,
-        via: 'ai',
-      });
 
       return {
         summary: `更新文章《${args.title ?? existing.title}》`,
@@ -860,7 +1013,7 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
       },
     },
     deletePostSchema,
-    async ({ env, user }, args) => {
+    async ({ env }, args) => {
       const post = await requirePost(env, args.id, args.slug);
       const result = await run(
         env,
@@ -868,7 +1021,6 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
         post.id,
       );
       if (result.meta.changes === 0) throw AppError.notFound('文章不存在或已在回收站');
-      await recordAudit(env, user, 'post.trash', 'post', post.id, { via: 'ai' });
       return {
         summary: `已将《${post.title}》移到回收站`,
         data: { id: post.id, slug: post.slug, deleted: true },
@@ -1100,7 +1252,7 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
       function: {
         name: 'generate_cover',
         description:
-          '根据文字描述生成一张封面插图并存入媒体库,返回图片地址。优先使用后台配置的生图 API,未配置时用 Workers AI 内置模型。适合文章缺封面时快速配图。',
+          '根据文字描述生成一张封面插图并存入媒体库,返回图片地址。优先使用后台配置的生图 API,未配置时用 Workers AI 内置模型。适合给已有文章单独补封面或用户明确只要封面图；写新文章时不要提前调用，改用 write_article 的 cover:true 让正文写完后再按最终正文生成。',
         parameters: {
           type: 'object',
           properties: {
@@ -1129,7 +1281,7 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
       function: {
         name: 'generate_image',
         description:
-          '调用后台「AI 设置 → 生图 API」生成一张图片并存入本站媒体库,返回图片地址与媒体 id。文生图、正文配图、封面都可用;尺寸可传 1024x1024、1536x1024 这类值,留空由服务商决定。',
+          '调用后台「AI 设置 → 生图 API」生成一张图片并存入本站媒体库,返回图片地址与媒体 id。文生图、正文配图、封面都可用;尺寸可传 1024x1024、1536x1024 这类值,留空由服务商决定。写新文章时不要提前调用，改用 write_article 的 illustrationCount / cover 让正文写完后再按最终正文生成。',
         parameters: {
           type: 'object',
           properties: {
@@ -1149,10 +1301,19 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
     },
     generateImageSchema,
     async ({ env }, args) => {
-      const image = await generateImageToMedia(env, args.prompt, {
-        size: args.size,
-        filename: args.filename,
-      });
+      let image: Awaited<ReturnType<typeof generateImageToMedia>>;
+      try {
+        image = await generateImageToMedia(env, args.prompt, {
+          size: args.size,
+          filename: args.filename,
+          // 定时任务里一次生图失败就会让整篇文章缺图，短暂抖动要自己扛过去。
+          retries: 2,
+        });
+      } catch (err) {
+        // 失败原因只回给模型一句话，线上排障要看完整错误（接口地址/HTTP 状态/体积）。
+        console.error('[ai-agent] generate_image 失败', err);
+        throw err;
+      }
       const dims = image.width && image.height ? `${image.width}×${image.height}` : '尺寸未知';
       return {
         summary: `已生成图片（${image.model}，${dims}，${formatBytes(image.size)}）`,
@@ -1367,7 +1528,7 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
       },
     },
     replacePostImageSchema,
-    async ({ env, user }, args) => {
+    async ({ env }, args) => {
       const post = await requirePost(env, args.id, args.slug);
       const oldUrl = args.oldUrl.trim();
       const newUrl = args.newUrl.trim();
@@ -1391,11 +1552,6 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
         countWords(nextContent),
         post.id,
       );
-      await recordAudit(env, user, 'post.update', 'post', post.id, {
-        title: post.title,
-        via: 'ai',
-        imageReplaced: true,
-      });
 
       return {
         summary: `已替换《${post.title}》中的图片地址${inContent ? '（正文）' : ''}${inCover ? '（封面）' : ''}`,
@@ -1481,7 +1637,7 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
       },
     },
     moderateCommentsSchema,
-    async ({ env, user }, args) => {
+    async ({ env }, args) => {
       const ids = [...new Set(args.ids)];
       if (args.action === 'delete') {
         for (const id of ids) await deleteCommentTree(env, id);
@@ -1493,11 +1649,6 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
           ...ids,
         );
       }
-      await recordAudit(env, user, `comment.batch.${args.action}`, 'comment', null, {
-        ids,
-        count: ids.length,
-        via: 'ai',
-      });
       return {
         summary: `已${args.action === 'delete' ? '删除' : `将 ${ids.length} 条评论标记为 ${args.action}`}`,
         data: { updated: ids.length, action: args.action },
@@ -1611,35 +1762,7 @@ const TOOL_ENTRIES: Record<string, ToolEntry> = {
         throw AppError.badRequest('搜索关键词太短,请把完整的关键词放进 query(例如「雷军」而不是「雷」)');
       }
 
-      const failures: string[] = [];
-
-      let source: 'monid' | WebSearchProvider | null = null;
-      let results: SearchResult[] = [];
-
-      const monidKey = await resolveMonidApiKey(env);
-      if (monidKey) {
-        try {
-          results = await searchViaMonid(monidKey, query, limit);
-          source = 'monid';
-        } catch (err) {
-          failures.push(`Monid 搜索失败（${searchErrorMessage(err, '未知错误')}）`);
-        }
-      } else {
-        failures.push('未配置 Monid 搜索 Key（后台 AI 设置 → 联网搜索）');
-      }
-
-      if (!source) {
-        const provider = resolveSearchProvider(env);
-        try {
-          results = await searchViaCloudflare(env, query, limit);
-          source = provider;
-        } catch (err) {
-          failures.push(`Web Search API 失败（${searchErrorMessage(err, '未知错误')}）`);
-        }
-      }
-
-      if (!source) throw AppError.upstream(`联网搜索失败：${failures.join('；')}`);
-
+      const { source, results } = await searchWeb(env, query, limit);
       const label = source === 'monid' ? 'Monid' : `Cloudflare/${source}`;
       return {
         summary: `搜索「${query}」（${label}，${results.length} 条）`,
@@ -1714,7 +1837,8 @@ function buildSystemPrompt(context?: AiChatContext): string {
     '11. 用户给出网页链接并希望你参考/改写时，用 fetch_web_page 读取正文；改写要保持原意，不要凭空补充事实，并在回复里注明来源链接。同一个链接不要重复抓取。',
     '12. 读取网页失败（登录墙、纯脚本渲染、非网页资源）时如实说明原因，不要猜造页面内容；搜索无结果时也如实说明，不要编造结果。',
     '13. 图片要满足公众号限制（jpg/png、单张 < 1MB、宽度 ≤ 1440）时，直接用 compress_image_from_url 传图片原始地址，一步完成压缩入库；不要先用 upload_media_from_url 传原图再压缩替换。',
-    '14. 需要凭空创作图片（配图、封面、插画）时用 generate_image；用户没要求就不要批量生图，一次只生成必要数量，避免浪费额度。',
+    '14. 需要单独创作图片（用户只要配图/封面/插画，或给已有文章补图）时用 generate_image / generate_cover，画面描述必须来自用户要求或已有文章内容；用户没要求就不要批量生图，一次只生成必要数量，避免浪费额度。',
+    '15. 用户要求写一篇博客文章、长文或草稿时，调用 write_article（传标题、写作要求和可选摘要/标签），服务端会分段写完正文并落库；用户要配图/插图时在 illustrationCount 里传数量（1–3），要封面时传 cover:true，服务端会在正文写完后按最终正文生成并插入。写新文章时不要在正文生成前调用 generate_image / generate_cover，也不要自己分段重写正文。只有用户已给出完整正文，或只是要建一篇空文章时，才用 create_post 传 contentMd。',
   );
   return lines.join('\n');
 }
@@ -1773,18 +1897,18 @@ async function executeTool(
   ctx: ToolContext,
   call: AiToolCall,
   actions: AiChatAction[],
-): Promise<unknown> {
+): Promise<{ result: unknown; draft?: AiArticleDraftResult }> {
   const entry = TOOL_ENTRIES[call.name];
   if (!entry) {
     const message = `未知工具：${call.name}`;
     actions.push({ tool: call.name, summary: message, ok: false });
-    return { ok: false, error: message };
+    return { result: { ok: false, error: message } };
   }
   // 模型也可能把工具调用写成正文(parseTextToolCalls),白名单必须在这里再拦一次。
   if (ctx.allowedTools && !ctx.allowedTools.has(call.name)) {
     const message = `当前流程不允许调用工具:${call.name}`;
     actions.push({ tool: call.name, summary: message, ok: false });
-    return { ok: false, error: message };
+    return { result: { ok: false, error: message } };
   }
 
   let args: unknown;
@@ -1793,17 +1917,20 @@ async function executeTool(
   } catch {
     const message = '工具参数不是合法 JSON';
     actions.push({ tool: call.name, summary: message, ok: false });
-    return { ok: false, error: message };
+    return { result: { ok: false, error: message } };
   }
 
   try {
     const outcome = await entry.execute(ctx, args);
     actions.push({ tool: call.name, summary: outcome.summary, ok: true });
-    return { ok: true, summary: outcome.summary, data: outcome.data };
+    return {
+      result: { ok: true, summary: outcome.summary, data: outcome.data },
+      ...(outcome.draft ? { draft: outcome.draft } : {}),
+    };
   } catch (err) {
     const message = err instanceof Error ? err.message : '工具执行失败';
     actions.push({ tool: call.name, summary: message, ok: false });
-    return { ok: false, error: message };
+    return { result: { ok: false, error: message } };
   }
 }
 
@@ -1818,6 +1945,8 @@ function fallbackReply(actions: AiChatAction[]): string {
 export interface AgentLoopResult extends AiChatResult {
   /** 工具执行过程中写入媒体库的图片地址(按调用顺序)。 */
   uploadedImageUrls: string[];
+  /** 本轮写作任务产出的草稿(由 `write_article` 填充)。 */
+  drafts: AiArticleDraftResult[];
 }
 
 /** 能产出「已入库图片」的工具:从它们的结果里收集封面候选。 */
@@ -1843,7 +1972,12 @@ interface ToolLoopOptions {
   maxRounds: number;
   /** 单次取数调用的超时;省略用「AI 设置」里的 `timeoutMs`。 */
   timeoutMs?: number;
-  /** 整体预算(毫秒):耗尽后停止取数、直接成文,避免占满 Cron 墙钟。 */
+  /**
+   * 整体预算(毫秒):耗尽后停止取数、直接成文。
+   *
+   * 这个值是「整个回合」的上限,所以要能盖住成文轮——调用方通常传
+   * 「AI 设置」里的 `timeoutMs`,让前端总能在自己的等待上限前拿到结果。
+   */
   budgetMs?: number;
   /** 允许调用工具的轮数;之后的轮次收回工具。省略 = 每轮都可以调用。 */
   toolRounds?: number;
@@ -1858,6 +1992,28 @@ interface ToolLoopOptions {
    * 实测 4 页 × 3000 字约 3.5 分钟,继续放大就会顶到流式上限。
    */
   maxToolResultChars?: number;
+  /**
+   * 过程事件回调:阶段提示、思考分片、正文分片、工具执行结果。
+   * 传入后成文轮强制走流式,后台助手据此把生成过程实时推给前端。
+   */
+  onEvent?: (event: AiChatStreamEvent) => void;
+}
+
+/**
+ * 整体预算里留给「成文」的份额。
+ *
+ * 取数轮把预算花光时,最后一轮就没有时间输出正文,用户只会拿到一句超时;
+ * 至少留 40%(45 秒起、180 秒封顶)给成文轮。
+ */
+function reserveForFinal(budgetMs: number | undefined): number {
+  if (budgetMs === undefined) return 0;
+  return Math.min(180_000, Math.max(45_000, Math.round(budgetMs * 0.4)));
+}
+
+/** 超时类错误:工具已经产生副作用时,用「已执行的操作」收尾比抛错更有用。 */
+function isTimeoutFailure(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : '';
+  return /超时|没有新内容|中断/.test(message);
 }
 
 /** 取数结束、要求模型直接成文时插入的一句提示。 */
@@ -1882,16 +2038,53 @@ async function runToolLoop(
 ): Promise<AgentLoopResult> {
   const actions: AiChatAction[] = [];
   const uploadedImageUrls: string[] = [];
+  const drafts: AiArticleDraftResult[] = [];
   const startedAt = Date.now();
   const maxRounds = options.maxRounds;
   const toolRounds = Math.min(options.toolRounds ?? maxRounds, maxRounds);
   const streamFinal = options.streamFinal === true;
   const toolResultChars = options.maxToolResultChars ?? MAX_TOOL_RESULT_CHARS;
+  /** 有事件回调时,取数轮与成文轮都改走流式,思考与正文边生成边推给前端。 */
+  const streamingEvents = typeof options.onEvent === 'function';
+  const emit = (event: AiChatStreamEvent): void => {
+    try {
+      options.onEvent?.(event);
+    } catch {
+      // 推送失败不影响 agent 本身继续执行。
+    }
+  };
+  const onStreamDelta = (delta: { text?: string; reasoning?: string }): void => {
+    if (delta.reasoning) emit({ type: 'thinking', text: delta.reasoning });
+    if (delta.text) emit({ type: 'content', text: delta.text });
+  };
+  // 取数轮只实时推思考:正文等本轮结束确认没有工具调用后再整段发,
+  // 避免模型把工具调用写成文本时那串 JSON 先漏进用户气泡。
+  const onRoundDelta = (delta: { reasoning?: string }): void => {
+    if (delta.reasoning) emit({ type: 'thinking', text: delta.reasoning });
+  };
 
   /** 预算剩余时间;预算耗尽时返回 0,用于让模型停止取数、直接成文。 */
   const remainingBudget = (): number | undefined => {
     if (options.budgetMs === undefined) return undefined;
     return Math.max(0, options.budgetMs - (Date.now() - startedAt));
+  };
+  /** 取数轮能用的剩余时间:先扣掉成文轮要用的份额。 */
+  const finalReserve = reserveForFinal(options.budgetMs);
+  const remainingForTools = (): number | undefined => {
+    const remaining = remainingBudget();
+    return remaining === undefined ? undefined : Math.max(0, remaining - finalReserve);
+  };
+
+  /**
+   * 写作任务能用的时间 = 总剩余 - 收尾回复的余量。
+   *
+   * 写作本身就是这一轮的主要产出，不能用取数轮的 `finalReserve`（40%）去卡它，
+   * 否则预算 10 分钟时只肯写 6 分钟；但也不能把预算全吃掉，否则写完之后的
+   * 「已完成」回复会因为超时为 0 直接失败。
+   */
+  ctx.remainingMs = () => {
+    const remaining = remainingBudget();
+    return remaining === undefined ? undefined : Math.max(0, remaining - WRITE_REPLY_RESERVE_MS);
   };
 
   /**
@@ -1901,19 +2094,19 @@ async function runToolLoop(
    * 不能反过来把用户配置的超时撑大。
    */
   const configuredTimeout = (await readAiSettings(ctx.env)).timeoutMs;
-  const capTimeout = (limit?: number): number => {
-    const remaining = remainingBudget();
+  const capTimeout = (limit: number | undefined, remaining: number | undefined): number => {
     const ceiling = limit === undefined ? configuredTimeout : Math.min(configuredTimeout, limit);
     return remaining === undefined ? ceiling : Math.min(ceiling, remaining);
   };
-  const toolCallTimeout = (): number => capTimeout(options.timeoutMs);
+  const toolCallTimeout = (): number => capTimeout(options.timeoutMs, remainingForTools());
   const finalCallTimeout = (): number =>
-    capTimeout(streamFinal ? options.streamTimeoutMs : options.timeoutMs);
+    capTimeout(streamFinal ? options.streamTimeoutMs : options.timeoutMs, remainingBudget());
 
   const finalize = (reply: string): AgentLoopResult => ({
     reply: reply.trim() || fallbackReply(actions),
     actions,
     uploadedImageUrls,
+    drafts,
   });
 
   /** 成文轮:收回工具,按需插入「资料已取完」的提示。 */
@@ -1923,18 +2116,67 @@ async function runToolLoop(
       messages.push({ role: 'user', content: FINAL_ANSWER_HINT });
       hinted = true;
     }
-    const text = streamFinal
-      ? await aiChatStream(ctx.env, messages, { timeoutMs: finalCallTimeout() })
-      : (await aiChatComplete(ctx.env, messages, undefined, finalCallTimeout())).text;
-    return finalize(text);
+    const timeout = finalCallTimeout();
+    emit({ type: 'phase', phase: '正在生成回复…' });
+    try {
+      const useStream = streamFinal || streamingEvents;
+      let text: string;
+      if (useStream) {
+        const outcome = await aiChatStreamDetailed(ctx.env, messages, {
+          timeoutMs: timeout,
+          onDelta: streamingEvents ? onStreamDelta : undefined,
+        });
+        text = outcome.text;
+      } else {
+        const completion = await aiChatComplete(ctx.env, messages, undefined, timeout);
+        if (completion.reasoning) emit({ type: 'thinking', text: completion.reasoning });
+        text = completion.text;
+        if (text) emit({ type: 'content', text });
+      }
+      return finalize(text);
+    } catch (err) {
+      // 工具已经改过数据时,「已执行 N 项操作」比一句「请求超时」有用得多:
+      // 用户能据此去文章/媒体列表确认结果,而不是以为整轮都失败了。
+      if (actions.length > 0 && isTimeoutFailure(err)) {
+        const ok = actions.filter((action) => action.ok).length;
+        return finalize(
+          `生成回复超时，已执行 ${ok}/${actions.length} 项操作；可在「AI 设置」里调大请求超时后重试。`,
+        );
+      }
+      throw err;
+    }
   };
 
   for (let round = 0; round < maxRounds; round++) {
     const remaining = remainingBudget();
-    if (remaining !== undefined && remaining <= 0) break;
+    if (remaining !== undefined && remaining <= finalReserve) break;
     if (round >= toolRounds) return write();
 
-    const completion = await aiChatComplete(ctx.env, messages, tools, toolCallTimeout());
+    emit({
+      type: 'phase',
+      phase: round === 0 ? '正在理解你的问题…' : '正在整理资料并决定下一步…',
+    });
+
+    let completion: { text: string; toolCalls: AiToolCall[]; reasoning?: string };
+    try {
+      if (streamingEvents) {
+        // 取数轮也走流式:绕开 Workers AI 非流式 ~120s 上限,思考分片实时可见,
+        // 同时仍能解析流式返回里的 tool_calls。
+        const outcome = await aiChatStreamDetailed(ctx.env, messages, {
+          timeoutMs: toolCallTimeout(),
+          tools,
+          onDelta: onRoundDelta,
+        });
+        completion = { text: outcome.text, toolCalls: outcome.toolCalls, reasoning: outcome.reasoning };
+      } else {
+        completion = await aiChatComplete(ctx.env, messages, tools, toolCallTimeout());
+        if (completion.reasoning) emit({ type: 'thinking', text: completion.reasoning });
+      }
+    } catch (err) {
+      // 取数轮超时不应把整轮直接判死:已有操作就进入收尾,让用户至少拿到明确结果。
+      if (isTimeoutFailure(err)) break;
+      throw err;
+    }
     const toolCalls =
       completion.toolCalls.length > 0 ? completion.toolCalls : parseTextToolCalls(completion.text);
 
@@ -1943,6 +2185,7 @@ async function runToolLoop(
       // 这段正文丢掉,下一轮在「资料已取完」的前提下正式成文 —— 只有成文轮
       // 走流式,才绕得开长文写作的 ~120s 非流式上限。
       if (streamFinal) continue;
+      if (completion.text) emit({ type: 'content', text: completion.text });
       return finalize(completion.text);
     }
 
@@ -1957,7 +2200,11 @@ async function runToolLoop(
     });
 
     for (const call of toolCalls) {
-      const result = await executeTool(ctx, call, actions);
+      emit({ type: 'phase', phase: `正在执行：${call.name}` });
+      const { result, draft } = await executeTool(ctx, call, actions);
+      const executed = actions[actions.length - 1];
+      if (executed) emit({ type: 'action', action: executed });
+      if (draft) drafts.push(draft);
       collectCoverImage(call.name, result, uploadedImageUrls);
       messages.push({
         role: 'tool',
@@ -1978,6 +2225,7 @@ export async function runAiAgent(
   user: SessionUser,
   history: AiChatMessage[],
   context?: AiChatContext,
+  options: { budgetMs?: number; onEvent?: (event: AiChatStreamEvent) => void } = {},
 ): Promise<AiChatResult> {
   const clean = history
     .filter((message) => (message.role === 'user' || message.role === 'assistant') && message.content.trim())
@@ -1991,15 +2239,27 @@ export async function runAiAgent(
     throw AppError.badRequest('请先输入要交给 AI 处理的内容');
   }
 
-  const lastUserMessage = [...clean].reverse().find((message) => message.role === 'user')?.content;
+  const lastUserMessage = [...clean].reverse().find((message) => message.role === 'user')?.content ?? '';
   const ctx: ToolContext = { env, user, lastUserMessage };
+  // 写作任务的进度直接复用聊天事件流：前端只展示，不再自己接力生成。
+  if (options.onEvent) {
+    ctx.onWriting = (progress) => options.onEvent?.({ type: 'writing', progress });
+  }
   const messages: ChatMessage[] = [
     { role: 'system', content: buildSystemPrompt(context) },
     ...clean,
   ];
   const tools = Object.values(TOOL_ENTRIES).map((entry) => entry.definition);
-  const { reply, actions } = await runToolLoop(ctx, messages, tools, { maxRounds: MAX_ROUNDS });
-  return { reply, actions };
+  const result = await runToolLoop(ctx, messages, tools, {
+    maxRounds: MAX_ROUNDS,
+    budgetMs: options.budgetMs,
+    onEvent: options.onEvent,
+  });
+  return {
+    reply: result.reply,
+    actions: result.actions,
+    ...(result.drafts.length > 0 ? { drafts: result.drafts } : {}),
+  };
 }
 
 /** `runToolAgent` 的选项。 */
@@ -2015,6 +2275,8 @@ export interface ToolAgentOptions {
   toolRounds?: number;
   /** 成文轮改用流式:长文写作绕开 Workers AI 非流式请求的 ~120s 上限。 */
   streamFinal?: boolean;
+  /** 流式事件回调（`streamingEvents` 等价于 `onEvent` 存在）。 */
+  onEvent?: (event: AiChatStreamEvent) => void;
   /** 流式成文轮的超时;省略用「AI 设置」里的 `timeoutMs`。 */
   streamTimeoutMs?: number;
   /**
@@ -2042,6 +2304,10 @@ export async function runToolAgent(
 ): Promise<AgentLoopResult> {
   const allowed = options.tools ? new Set(options.tools) : undefined;
   const ctx: ToolContext = { env, user, lastUserMessage: userMessage, allowedTools: allowed };
+  // 写作任务（`write_article`）的进度与聊天入口共用同一组 SSE 事件。
+  if (options.onEvent) {
+    ctx.onWriting = (progress) => options.onEvent?.({ type: 'writing', progress });
+  }
   const messages: ChatMessage[] = [
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userMessage },
@@ -2057,5 +2323,6 @@ export async function runToolAgent(
     streamFinal: options.streamFinal,
     streamTimeoutMs: options.streamTimeoutMs,
     maxToolResultChars: options.maxToolResultChars,
+    onEvent: options.onEvent,
   });
 }

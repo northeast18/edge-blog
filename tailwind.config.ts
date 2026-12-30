@@ -6,6 +6,10 @@ import type { Config } from 'tailwindcss';
  * without recompiling Tailwind. See src/styles/tokens.css.
  */
 const withVar = (name: string) => `rgb(var(${name}) / <alpha-value>)`;
+// 正文色允许挂一层固定透明度（暗色下用 --c-fg-alpha 压低纯白），`text-fg/80`
+// 之类的写法仍可在此基础上继续叠加。
+const withAlphaVar = (name: string) =>
+  `rgb(var(${name}) / calc(var(${name}-alpha, 1) * <alpha-value>))`;
 
 export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],
@@ -18,7 +22,7 @@ export default {
         'surface-2': withVar('--c-surface-2'),
         border: withVar('--c-border'),
         line: withVar('--c-border'),
-        fg: withVar('--c-fg'),
+        fg: withAlphaVar('--c-fg'),
         muted: withVar('--c-muted'),
         faint: withVar('--c-faint'),
         brand: withVar('--c-brand'),
@@ -34,6 +38,7 @@ export default {
         sans: ['var(--font-sans)'],
         serif: ['var(--font-serif)'],
         heading: ['var(--font-heading)'],
+        display: ['var(--font-display)'],
         mono: ['var(--font-mono)'],
       },
       borderRadius: {
@@ -47,7 +52,9 @@ export default {
       maxWidth: {
         content: 'var(--max-width)',
         prose: 'var(--max-width)',
-        reading: '68ch',
+        // 正文测量宽度：44rem ≈ 704px，17px 下约 41 个汉字/行。
+        // 不用 ch：ch 随字体变化，中文正文口径会漂。
+        reading: 'var(--reading-measure)',
         rail: '20rem',
       },
       fontSize: {

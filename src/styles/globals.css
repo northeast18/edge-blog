@@ -45,11 +45,19 @@
   h5,
   h6 {
     @apply font-heading font-semibold text-fg;
-    line-height: 1.15;
+    line-height: 1.18;
+    letter-spacing: -0.02em;
   }
 
   p {
     text-wrap: pretty;
+  }
+
+  /* 表格/统计里的数字对齐，避免换行后宽度跳动。 */
+  .eb-num {
+    font-family: var(--font-display);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum' 1, 'ss01' 1;
   }
 
   /* Visible, consistent focus ring for keyboard users. */
@@ -89,13 +97,15 @@
     scroll-margin-top: calc(var(--eb-header-h, 64px) + 1.5rem);
   }
   .prose-article h2 {
-    @apply mt-12 mb-4 text-2xl;
+    @apply mt-14 mb-5 text-2xl;
+    letter-spacing: -0.015em;
   }
   .prose-article h3 {
-    @apply mt-9 mb-3 text-xl;
+    @apply mt-10 mb-3 text-xl;
+    letter-spacing: -0.01em;
   }
   .prose-article h4 {
-    @apply mt-7 mb-2 text-lg;
+    @apply mt-8 mb-2 text-lg;
   }
   .prose-article p,
   .prose-article li {
@@ -114,13 +124,16 @@
     margin-top: 0.35em;
   }
   .prose-article blockquote {
-    @apply border-l-2 border-brand/40 pl-4 italic text-muted;
+    @apply my-8 rounded-xl border border-border/70 bg-surface-2/50 px-5 py-4 text-[1.0625rem] leading-relaxed text-fg/85;
+  }
+  .prose-article blockquote p {
+    @apply text-fg/85;
   }
   .prose-article code:not(pre code) {
-    @apply rounded-md bg-surface-2 px-1.5 py-0.5 font-mono text-[0.85em] text-fg;
+    @apply rounded border border-border/60 bg-surface-2 px-1.5 py-0.5 font-mono text-[0.85em] text-fg;
   }
   .prose-article pre {
-    @apply my-6 overflow-x-auto rounded-xl bg-surface-2 p-4 text-sm leading-relaxed;
+    @apply my-6 overflow-x-auto rounded-xl border border-border/70 bg-surface-2/70 p-4 text-sm leading-relaxed;
   }
   .prose-article pre code {
     @apply bg-transparent p-0 font-mono;
@@ -385,11 +398,15 @@
   .eb-hero-pull {
     margin-top: calc(-1 * var(--eb-header-h, 64px));
   }
-  /* 无媒体时的纸张底纹：用极淡的点阵代替渐变，静态且不抢内容。 */
+  /* 无媒体时的英雄区底：冷白 + 极淡点阵 + 两团品牌色柔光，静态且不抢内容。 */
   .eb-hero-paper {
+    background-color: rgb(var(--c-surface));
     background-image:
-      radial-gradient(120% 120% at 0% 0%, rgb(var(--c-brand) / 0.1), transparent 55%),
-      radial-gradient(100% 100% at 100% 0%, rgb(var(--c-brand) / 0.06), transparent 52%);
+      radial-gradient(circle at 1px 1px, rgb(var(--c-fg) / 0.055) 1px, transparent 0),
+      radial-gradient(75% 110% at 100% 0%, rgb(var(--c-brand) / 0.1), transparent 62%),
+      radial-gradient(60% 90% at 0% 100%, rgb(var(--c-brand) / 0.05), transparent 58%);
+    background-size: 22px 22px, auto, auto;
+    background-repeat: repeat, no-repeat, no-repeat;
   }
   .eb-hero-pull-left {
     margin-top: calc(-1 * var(--eb-header-h, 64px));
@@ -401,35 +418,21 @@
     }
   }
 
-  /* ---- index elements --------------------------------------------------- */
-  .eb-index-num {
-    font-size: 0.75rem;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    color: rgb(var(--c-faint));
-  }
-  .eb-kicker {
-    font-size: 0.75rem;
-    line-height: 1.2;
-    font-weight: 600;
-    letter-spacing: 0.01em;
-    color: rgb(var(--c-muted));
-  }
-  /* 行式索引：hover 时编号与标题同时变强调色。 */
-  .eb-index-row .eb-index-num {
-    transition: color 120ms ease;
-  }
-  .eb-index-row:hover .eb-index-num {
-    color: rgb(var(--c-brand));
-  }
-
   /* ---- hero scrims ------------------------------------------------------ */
+  /* 压暗层只跟随后台的 overlayLight / overlayDark，不额外叠加任何固定渐变。 */
   .eb-hero-scrim {
     z-index: 3;
     background: rgb(var(--c-bg) / var(--eb-hero-ol-light, 0));
   }
   [data-mode='dark'] .eb-hero-scrim {
     background: rgb(var(--c-bg) / var(--eb-hero-ol-dark, 0));
+  }
+
+  /* 卡片封面：亮色主题不加层，暗色主题与 hero 共用 --c-bg 压暗。
+     用独立的一层（而不是给 <img> 加 filter），这样缩放/描边仍作用在图片上，
+     压暗层不会跟着 hover 放大，也不会影响封面底部那条文字渐变。 */
+  [data-mode='dark'] .eb-cover-scrim {
+    background: rgb(var(--c-bg) / var(--eb-cover-ol-dark, 0.3));
   }
 
   /* 压在图片/视频上的文字与图标。 */
@@ -456,13 +459,21 @@
     padding-left: max(var(--gutter), env(safe-area-inset-left));
     padding-right: max(var(--gutter), env(safe-area-inset-right));
   }
-  .container-reading {
-    width: 100%;
-    max-width: var(--max-width);
+  /* 正文 + 目录：容器宽度由「目录栏 + 间距 + 正文测量宽度」推导，
+     不要用 max-w-6xl 之类的整数，否则正文会被拉宽或留白不对称。
+     窄屏只有一个栏位，子元素自己的 max-w-reading 已经负责收口。 */
+  .article-layout {
+    max-width: calc(15rem + 3rem + var(--reading-measure));
     margin-inline: auto;
   }
-  .text-balance {
-    text-wrap: balance;
+  .eb-display {
+    font-family: var(--font-display);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    line-height: 1.02;
+  }
+  .eb-rule {
+    border-top: 1px solid rgb(var(--c-border) / 0.9);
   }
   .text-pretty {
     text-wrap: pretty;
@@ -546,6 +557,7 @@
     --c-border: 168 168 160;
   }
   [data-mode='dark'] {
+    --c-fg-alpha: 1;
     --c-muted: 206 212 207;
     --c-faint: 174 180 175;
     --c-border: 92 98 102;

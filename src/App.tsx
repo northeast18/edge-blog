@@ -8,7 +8,6 @@ import { AuthProvider } from './providers/AuthProvider';
 import { ToastProvider } from './providers/ToastProvider';
 
 import { HomePage } from './pages/HomePage';
-import { PostListPage } from './pages/PostListPage';
 import { ColumnsPage } from './pages/ColumnsPage';
 import { TagsPage } from './pages/TagsPage';
 import { ArchivePage } from './pages/ArchivePage';
@@ -47,7 +46,6 @@ const TagsAdminPage = lazy(() => import('./pages/admin/TagsAdminPage').then((m) 
 const ColumnsAdminPage = lazy(() =>
   import('./pages/admin/ColumnsAdminPage').then((m) => ({ default: m.ColumnsAdminPage })),
 );
-const AuditLogPage = lazy(() => import('./pages/admin/AuditLogPage').then((m) => ({ default: m.AuditLogPage })));
 
 function FullPageSpinner() {
   return (
@@ -85,7 +83,6 @@ export function App() {
               <Routes>
                 <Route element={<RootLayout />}>
                   <Route index element={<HomePage />} />
-                  <Route path="posts" element={<PostListPage />} />
                   <Route path="posts/:slug" element={<PublicRoute><PostDetailPage /></PublicRoute>} />
                   <Route path="columns" element={<ColumnsPage />} />
                   <Route
@@ -131,7 +128,6 @@ export function App() {
                   <Route path="ai" element={<AiSettingsPage />} />
                   <Route path="wechat" element={<WechatSettingsPage />} />
                   <Route path="automation" element={<AutomationPage />} />
-                  <Route path="audit" element={<AuditLogPage />} />
                   <Route path="account" element={<AccountPage />} />
                 </Route>
               </Routes>

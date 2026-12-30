@@ -28,8 +28,27 @@ export function resolveSidebarModules(modules?: SidebarModule[]): SidebarModule[
 }
 
 /** 侧栏是否有任何卡片处于开启状态；全关时上层不渲染侧栏列。 */
-export function hasVisibleSidebarCards(modules?: SidebarModule[]): boolean {
-  return resolveSidebarModules(modules).some((module) => module.enabled);
+export function hasVisibleSidebarCards(modules?: SidebarModule[], omit?: SidebarModuleId[]): boolean {
+  return resolveSidebarModules(modules).some(
+    (module) => module.enabled && !(omit ?? []).includes(module.id),
+  );
+}
+
+/**
+ * 页面本身就在讲这件事时，侧栏不要再重复一遍。
+ *
+ * `/tags` 的正文和侧栏「标签」卡是同一份数据（32 个链接里 16 个完全重复），
+ * `/columns` 与专栏详情同理。这里只做路由级去重，用户自己的开关仍然有效。
+ */
+export function sidebarOmitFor(pathname: string): SidebarModuleId[] {
+  const exact: Record<string, SidebarModuleId[]> = {
+    '/tags': ['tags'],
+    '/columns': ['columns'],
+    '/about': ['about'],
+  };
+  if (exact[pathname]) return exact[pathname];
+  if (pathname.startsWith('/columns/')) return ['columns'];
+  return [];
 }
 
 function RailSection({
@@ -42,9 +61,9 @@ function RailSection({
   children: ReactNode;
 }) {
   return (
-    <section className="rounded-2xl bg-surface p-4 shadow-card sm:p-5">
+    <section className="rounded-2xl border border-border/70 bg-surface p-4 shadow-card sm:p-5">
       <div className="mb-3 flex items-center justify-between gap-3">
-        <h2 className="eb-kicker">{label}</h2>
+        <h2 className="text-sm font-semibold text-fg">{label}</h2>
         {action}
       </div>
       {children}
@@ -56,7 +75,7 @@ function RailSection({
  * 页边索引栏：圆角面板承载索引信息，配合小号标签，
  * 与正文形成“索引 → 内容”的阅读顺序。
  */
-export function Sidebar() {
+export function Sidebar({ omit }: { omit?: SidebarModuleId[] } = {}) {
   const { settings } = useSettings();
   const { site, features, layout } = settings;
   const vt = features.viewTransitions;
@@ -66,8 +85,10 @@ export function Sidebar() {
   const recent = useAsync(() => api.get<PostSummary[]>('/posts?perPage=5&sort=newest').then((r) => r.data), []);
   const tags = useAsync(() => fetchTags(), []);
 
+  const hidden = omit ?? [];
   const modules = resolveSidebarModules(layout.sidebarModules);
-  const enabled = (id: SidebarModuleId) => modules.some((m) => m.id === id && m.enabled);
+  const enabled = (id: SidebarModuleId) =>
+    !hidden.includes(id) && modules.some((m) => m.id === id && m.enabled);
 
   // 没有绑定任何专栏时接口返回空数组，卡片自然不渲染。
   const columnsEnabled = enabled('columns');
@@ -115,9 +136,9 @@ export function Sidebar() {
           label="最新"
           action={
             <Link
-              to="/posts"
+              to="/#latest"
               viewTransition={vt}
-              className="eb-kicker inline-flex items-center gap-1 no-underline hover:text-brand"
+              className="inline-flex items-center gap-1 text-xs font-medium text-muted no-underline transition-colors hover:text-brand"
             >
               全部
               <Icon name="arrowRight" size={12} />
@@ -125,14 +146,13 @@ export function Sidebar() {
           }
         >
           <ol>
-            {(recent.data ?? []).map((post, i) => (
+            {(recent.data ?? []).map((post) => (
               <li key={post.id}>
                 <Link
                   to={`/posts/${post.slug}`}
                   viewTransition={vt}
-                  className="eb-index-row group -mx-2 flex items-start gap-3 rounded-xl px-2 py-2.5 no-underline transition-colors hover:bg-surface-2"
+                  className="group -mx-2 flex items-start gap-3 rounded-xl px-2 py-2.5 no-underline transition-colors hover:bg-surface-2"
                 >
-                  <span className="eb-index-num pt-0.5">{String(i + 1).padStart(2, '0')}</span>
                   <span className="min-w-0 flex-1">
                     <span className="line-clamp-2 block text-sm font-medium leading-snug text-fg transition-colors group-hover:text-brand">
                       {post.title}
@@ -159,7 +179,7 @@ export function Sidebar() {
             <Link
               to="/columns"
               viewTransition={vt}
-              className="eb-kicker inline-flex items-center gap-1 no-underline hover:text-brand"
+              className="inline-flex items-center gap-1 text-xs font-medium text-muted no-underline transition-colors hover:text-brand"
             >
               全部
               <Icon name="arrowRight" size={12} />
@@ -202,11 +222,11 @@ export function Sidebar() {
             {tags.data.map((tag) => (
               <Link
                 key={tag.id}
-                to={`/posts?tag=${encodeURIComponent(tag.slug)}`}
+                to={`/?tag=${encodeURIComponent(tag.slug)}#latest`}
                 className="group inline-flex items-baseline gap-1.5 text-sm text-muted no-underline transition-colors hover:text-brand"
               >
                 {tag.name}
-                <span className="eb-index-num">{tag.post_count}</span>
+                <span className="text-[11px] tabular-nums text-faint">{tag.post_count}</span>
               </Link>
             ))}
           </div>

@@ -12,6 +12,7 @@ import { Input, Select, Textarea } from '../../components/ui/Field';
 import { Switch } from '../../components/ui/Switch';
 import { EmptyState } from '../../components/ui/Feedback';
 import { Section } from '../../components/ui/Section';
+import { PageHeader, ActionBar } from '../../components/admin/PageChrome';
 import { Icon } from '../../components/ui/icons';
 import { MediaPicker } from '../../components/admin/MediaPicker';
 
@@ -150,17 +151,11 @@ export function WechatSettingsPage() {
 
   return (
     <div className="pb-16">
-      <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-fg">公众号设置</h1>
-          <p className="mt-1 text-sm text-muted">
-            把站内文章推送到微信公众号草稿箱；AppID / AppSecret 只保存在服务端
-          </p>
-        </div>
-        <Button onClick={() => void save()} loading={saving}>
-          <Icon name="save" size={16} /> 保存
-        </Button>
-      </header>
+      <PageHeader
+        title="公众号设置"
+        icon="globe"
+        description="把站内文章推送到微信公众号草稿箱；AppID / AppSecret 只保存在服务端"
+      />
 
       <div className="grid gap-5 lg:grid-cols-2">
         <Section
@@ -406,7 +401,7 @@ export function WechatSettingsPage() {
 
         <Section
           title="文末小程序卡片"
-          description="在每篇推送文章末尾追加一张自绘样式的小程序卡片，点击跳转小程序"
+          description="在每篇推送文章末尾追加一张自绘样式的小程序卡片，点击跳转小程序；卡片的内联样式会占用正文约 1000 字符（计入微信 2 万字符上限），不需要时关闭可省下这部分额度"
           icon="sparkles"
           className="lg:col-span-2"
         >
@@ -520,6 +515,12 @@ export function WechatSettingsPage() {
           )}
         </Section>
       </div>
+
+      <ActionBar status="修改后点击保存，立即生效">
+        <Button onClick={() => void save()} loading={saving}>
+          <Icon name="save" size={16} /> 保存
+        </Button>
+      </ActionBar>
 
       <MediaPicker
         open={cardPicker}

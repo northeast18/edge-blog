@@ -13,6 +13,7 @@
  * 本模块保持纯函数（无 env / 网络），便于单测。
  */
 import { Marked, type Tokens } from 'marked';
+import { looksLikeHtmlBody } from '@shared/content';
 import { escapeHtml } from './sanitize';
 
 /** draft/add 的硬约束（已核对官方文档）。 */
@@ -20,6 +21,15 @@ export const WECHAT_TITLE_MAX = 32;
 export const WECHAT_DIGEST_MAX = 120;
 export const WECHAT_CONTENT_MAX_CHARS = 20_000;
 export const WECHAT_CONTENT_MAX_BYTES = 1024 * 1024;
+
+/**
+ * 图片消息（贴图 newspic）的正文上限：微信只允许 1000 字，且只支持纯文本。
+ *
+ * 这个限制和图文消息的「2 万字符」不是一回事：图片消息的 `content` 在后台
+ * 编辑器里就是「描述」，超过 1000 字会被 `draft/add` 直接判成 45166
+ * invalid content（不是 40007 之类的参数错误，容易误判成字符/图片问题）。
+ */
+export const WECHAT_NEWSPIC_CONTENT_MAX_CHARS = 1000;
 
 /** 正文图片占位符前缀；调用方按索引替换成 uploadimg 返回的 URL。 */
 export const WX_IMAGE_PLACEHOLDER = '{{WXIMG:';
@@ -238,6 +248,54 @@ export function renderWechatContent(markdown: string): WechatRenderedContent {
   return { html, images };
 }
 
+/**
+ * 判断正文是不是「原样转发」存的 HTML 文档。
+ *
+ * 判定口径收在 `@shared/content`：前台渲染（`src/lib/markdown.ts`）、公众号装配
+ * （`buildWechatBody`）与字数/摘要统计必须一致，否则同一篇文章会在站点与公众号里
+ * 表现成两种样子。这里保留旧名字，避免公众号链路大面积改名。
+ */
+export function looksLikeHtmlDocument(text: string): boolean {
+  return looksLikeHtmlBody(text);
+}
+
+/** 内联样式里的危险属性：事件处理器、`javascript:` 协议。 */
+function stripUnsafeAttributes(html: string): string {
+  return html
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/\s(?:href|src)\s*=\s*("\s*javascript:[^"]*"|'\s*javascript:[^']*'|javascript:[^\s>]+)/gi, '');
+}
+
+/**
+ * 原样转发的正文渲染：保留作者写的内联样式，只做必要清理。
+ *
+ * 与 `renderWechatContent` 的区别是**不经过 marked**——原样转发的 HTML 本来
+ * 就是公众号编辑器可接受的形态，再过一遍 Markdown 只会把标签全部丢掉。
+ * 这里仍然清掉 `<script>/<style>`、注释、`on*` 事件与 `javascript:` 协议，
+ * 并把 `<img>` 换成统一占位符，交给调用方上传 `media/uploadimg` 后回填。
+ */
+export function renderWechatHtmlContent(html: string): WechatRenderedContent {
+  const images: string[] = [];
+  let out = (html ?? '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<\s*(script|style|noscript|iframe|object|embed|svg)[\s\S]*?<\s*\/\s*\1\s*>/gi, '')
+    .replace(/<(?:meta|link|base|title)\b[^>]*\/?>/gi, '')
+    .replace(/<\/?(?:html|body|head)\b[^>]*>/gi, '');
+
+  out = stripUnsafeAttributes(out);
+
+  out = out.replace(/<img\b[^>]*>/gi, (tag) => {
+    const match = /\bsrc\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
+    const src = (match?.[2] ?? match?.[3] ?? '').trim();
+    if (!src) return '';
+    const index = images.length;
+    images.push(src);
+    return `<img src="${WX_IMAGE_PLACEHOLDER}${index}}}" style="max-width:100%;height:auto;display:block;margin:8px auto;" />`;
+  });
+
+  return { html: out.trim(), images };
+}
+
 /** marked 渲染文本时会转义的常见实体；用于把 HTML 还原成纯文本。 */
 const HTML_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -376,4 +434,18 @@ export function validateWechatContent(html: string, markdownChars?: number): str
     return `公众号正文 ${Math.round(size.bytes / 1024)}KB${origin},超过微信 1MB 上限,请精简后再推送`;
   }
   return null;
+}
+
+/**
+ * 图片消息（贴图）的正文校验：纯文本、最多 1000 字。
+ *
+ * 不要复用 `validateWechatContent()`：那个按渲染后的 HTML 统计 2 万字符，
+ * 图片消息的 `content` 是纯文本、上限 1000 字，超了微信只回 45166
+ * invalid content，看不出是字数问题。
+ */
+export function validateNewspicContent(text: string): string | null {
+  const chars = Array.from(text).length;
+  if (chars <= WECHAT_NEWSPIC_CONTENT_MAX_CHARS) return null;
+  const over = chars - WECHAT_NEWSPIC_CONTENT_MAX_CHARS;
+  return `图片消息正文 ${chars} 字，超过微信 ${WECHAT_NEWSPIC_CONTENT_MAX_CHARS} 字上限（至少需删减 ${over} 字）。图片消息只支持纯文本，请精简正文后再推送，或改用「图文消息」。`;
 }

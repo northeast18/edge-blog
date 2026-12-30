@@ -34,11 +34,10 @@ export function ShareButtons({ title, slug }: { title: string; slug: string }) {
   };
 
   const btn =
-    'inline-flex h-9 w-9 items-center justify-center rounded-lg bg-surface text-muted shadow-card transition-shadow hover:text-fg hover:shadow-lift';
+    'inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border/70 bg-surface text-muted transition-colors hover:border-brand/40 hover:text-fg';
 
   return (
     <div className="flex items-center gap-2">
-      <span className="text-xs text-faint">分享</span>
       <button type="button" onClick={copy} className={btn} aria-label="复制链接" title="复制链接">
         <Icon name={copied ? 'check' : 'copy'} size={16} />
       </button>

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { AiImageProvider, AiSettingsView, AiProvider } from '@shared/types';
 import { AI_DEFAULTS } from '@shared/settings-defaults';
-import { api } from '../../lib/api';
+import { api, setAiRequestBudget } from '../../lib/api';
 import { useDocumentTitle } from '../../hooks';
 import { useSettings } from '../../providers/SettingsProvider';
 import { useToast } from '../../providers/ToastProvider';
@@ -10,6 +10,7 @@ import { Input, Select, Textarea } from '../../components/ui/Field';
 import { ComboBox } from '../../components/ui/ComboBox';
 import { Switch } from '../../components/ui/Switch';
 import { Section } from '../../components/ui/Section';
+import { PageHeader, ActionBar } from '../../components/admin/PageChrome';
 import { Icon } from '../../components/ui/icons';
 import { cn } from '../../lib/utils';
 
@@ -51,6 +52,20 @@ const IMAGE_PROVIDERS: Array<{
     model: '',
   },
 ];
+
+/** 生图测试的返回结构：成功时给出可直接显示的预览地址。 */
+type ImageTestResult =
+  | {
+      ok: true;
+      url: string;
+      provider: string;
+      model: string;
+      width: number | null;
+      height: number | null;
+      size: number;
+      durationMs: number;
+    }
+  | { ok: false; message: string };
 
 type FormState = Omit<
   AiSettingsView,
@@ -108,6 +123,9 @@ export function AiSettingsPage() {
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  /** 生图测试结果：成功带预览地址，失败带原因。 */
+  const [imageTest, setImageTest] = useState<ImageTestResult | null>(null);
+  const [imageTesting, setImageTesting] = useState(false);
   const [models, setModels] = useState<Array<{ id: string; label: string }>>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
 
@@ -124,6 +142,7 @@ export function AiSettingsPage() {
         setHasMonidApiKey(data.hasMonidApiKey);
         setHasImageApiKey(data.hasImageApiKey);
         setBindingAvailable(data.bindingAvailable);
+        setAiRequestBudget(data.timeoutMs);
       } catch (err) {
         if (!cancelled) toastError(err instanceof Error ? err.message : '加载 AI 设置失败');
       } finally {
@@ -197,6 +216,7 @@ export function AiSettingsPage() {
       setHasMonidApiKey(data.hasMonidApiKey);
       setHasImageApiKey(data.hasImageApiKey);
       setBindingAvailable(data.bindingAvailable);
+      setAiRequestBudget(data.timeoutMs);
       setApiKey('');
       setClearKey(false);
       setMonidKey('');
@@ -246,28 +266,48 @@ export function AiSettingsPage() {
     }
   };
 
+  /**
+   * 测试生图 API。
+   *
+   * 服务端读的是**已保存**的设置（API Key 不回传前端），所以改完地址 / 模型 /
+   * Key 要先保存再测；结果图会存入媒体库并标记为未使用。
+   */
+  const testImageApi = async () => {
+    setImageTesting(true);
+    setImageTest(null);
+    try {
+      const { data } = await api.post<{
+        url: string;
+        provider: string;
+        model: string;
+        width: number | null;
+        height: number | null;
+        size: number;
+        durationMs: number;
+      }>('/ai/test-image', {});
+      setImageTest({ ok: true, ...data });
+      success('生图 API 可用');
+    } catch (err) {
+      setImageTest({
+        ok: false,
+        message: err instanceof Error ? err.message : '生图测试失败',
+      });
+    } finally {
+      setImageTesting(false);
+    }
+  };
+
   if (!ready) {
     return <div className="py-20 text-center text-sm text-faint">载入中…</div>;
   }
 
   return (
     <div className="pb-16">
-      <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-fg">AI 设置</h1>
-          <p className="mt-1 text-sm text-muted">
-            默认使用 Cloudflare Workers AI，也可接入任意 OpenAI 兼容服务；接口密钥只保存在服务端
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="ghost" onClick={restoreDefaults}>
-            <Icon name="close" size={16} /> 恢复默认值
-          </Button>
-          <Button onClick={() => void save()} loading={saving}>
-            <Icon name="save" size={16} /> 保存
-          </Button>
-        </div>
-      </header>
+      <PageHeader
+        title="AI 设置"
+        icon="sparkles"
+        description="默认使用 Cloudflare Workers AI，也可接入任意 OpenAI 兼容服务；接口密钥只保存在服务端"
+      />
 
       <div className="grid gap-5 lg:grid-cols-2">
         <Section
@@ -433,6 +473,23 @@ export function AiSettingsPage() {
           )}
 
           <div className="border-t border-border/40 pt-4">
+            <p className="mb-3 text-xs text-faint">
+              读图模型：仅在封面勾选「用封面图生成正文素材」时使用；留空则不做画面描述
+            </p>
+            <Input
+              label="读图模型（视觉，选填）"
+              value={form.visionModel}
+              onChange={(e) => set('visionModel', e.target.value)}
+              placeholder={
+                isCloudflare
+                  ? '@cf/meta/llama-3.2-11b-vision-instruct'
+                  : 'gpt-4o / qwen-vl-max 等支持图片输入的模型'
+              }
+              hint="与上方服务商共用接口地址与 Key。纯文本模型（如 deepseek-chat）不看图片，只会按文章主题编描述，所以不要填纯文本模型。"
+            />
+          </div>
+
+          <div className="border-t border-border/40 pt-4">
             <p className="mb-3 text-xs text-faint">生成参数：控制模型输出长度、随机性与请求超时</p>
             <div className="grid gap-4 sm:grid-cols-3">
               <Input
@@ -479,6 +536,46 @@ export function AiSettingsPage() {
             label="启用生图"
             description="关闭时 agent 不会调用生图工具，也不会产生生图费用"
           />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              loading={imageTesting}
+              disabled={!form.imageEnabled || !imageUsable}
+              onClick={() => void testImageApi()}
+            >
+              <Icon name="zap" size={15} /> 测试生图
+            </Button>
+            <span className="text-xs text-muted">按已保存的配置生成一张测试图，改动请先保存</span>
+          </div>
+
+          {imageTest?.ok && (
+            <div className="rounded-xl bg-surface-2/60 p-3">
+              <p className="text-xs leading-relaxed text-muted">
+                {imageTest.provider} · {imageTest.model} ·{' '}
+                {imageTest.width && imageTest.height
+                  ? `${imageTest.width}×${imageTest.height}`
+                  : '尺寸未知'}{' '}
+                · {Math.round(imageTest.size / 1024)} KB · {(imageTest.durationMs / 1000).toFixed(1)}s
+              </p>
+              <img
+                src={imageTest.url}
+                alt="生图测试结果"
+                className="mt-2 w-full max-w-xs rounded-lg object-cover ring-1 ring-fg/10"
+              />
+              <p className="mt-2 text-xs text-faint">
+                测试图已存入媒体库并标记为未使用，可在「媒体库」里清理。
+              </p>
+            </div>
+          )}
+          {imageTest && !imageTest.ok && (
+            <p className="rounded-xl border border-danger/30 bg-danger/5 p-3 text-xs leading-relaxed text-danger">
+              {imageTest.message}
+            </p>
+          )}
+
           <Select
             label="生图服务商"
             value={form.imageProvider}
@@ -647,6 +744,15 @@ export function AiSettingsPage() {
           />
         </Section>
       </div>
+
+      <ActionBar status="修改后点击保存，立即生效">
+        <Button variant="ghost" onClick={restoreDefaults}>
+          <Icon name="close" size={16} /> 恢复默认值
+        </Button>
+        <Button onClick={() => void save()} loading={saving}>
+          <Icon name="save" size={16} /> 保存
+        </Button>
+      </ActionBar>
     </div>
   );
 }

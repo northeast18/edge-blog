@@ -16,6 +16,7 @@ import { AppError } from './errors';
 import { generateImageToMedia } from './image-gen';
 import { ingestRemoteImage, loadImageSource, storeImageInMedia } from './media-ingest';
 import { EXT_BY_MIME, IMAGE_MAX_SIZE, isVideoMime, sniffImageMime } from './media-file';
+import { stripMarkdown } from './sanitize';
 
 const COVER_MODEL = '@cf/black-forest-labs/flux-1-schnell';
 
@@ -89,10 +90,14 @@ export async function generateCoverImage(env: Env, prompt: string): Promise<stri
   }
 }
 
-/** 组装封面提示词:任务自定义提示优先,否则用文章标题兜底。 */
-export function buildCoverPrompt(task: AutomationTask, title: string): string {
+/** 组装封面提示词:任务自定义提示优先,否则用文章标题 + 正文摘要兜底。 */
+export function buildCoverPrompt(task: AutomationTask, title: string, contentMd = ''): string {
   const hint = task.cover_prompt.trim();
-  const base = hint || title;
+  const excerpt = contentMd
+    ? stripMarkdown(contentMd).replace(/\s+/g, ' ').trim().slice(0, 260)
+    : '';
+  const topic = hint || title;
+  const base = excerpt ? `${topic}，文章内容：${excerpt}` : topic;
   return `${base},简约现代的博客封面插图,构图干净,适合作为文章头图`.slice(0, 2000);
 }
 
@@ -142,8 +147,20 @@ const COVER_VISION_SYSTEM_PROMPT = [
   '用户会给出一张将作为文章封面的图片，请用中文客观描述画面内容，作为写作素材。',
   '只描述你实际看到的内容：主体、场景、构图、风格、色彩、画面中可辨认的文字。',
   '不要猜测拍摄地点或人物身份，不要评价图片好坏，不要输出标题、列表或解释。',
-  '只输出一段 120–200 字的描述。',
+  '不要压缩篇幅，也不要设定字数上限：画面里的每个可见元素都要写到——主体及其姿态、服饰、表情与眼神，',
+  '前后景与陪体，光线方向、明暗层次、色调与饱和度，材质与纹理，构图与视角，画风与笔触，',
+  '以及画面中出现的所有文字（原样抄录）。宁长勿略，细节越完整越好。',
+  '只输出描述正文，不要写「这张图片展示了」这类开场，也不要分段标题。',
 ].join('\n');
+
+/**
+ * 读图请求的 token 预算下限。
+ *
+ * 封面描述要完整写清细节，比「一句话概括」长得多；「AI 设置」里的 maxTokens
+ * 通常按正文生成偏好配置，可能偏小并在这里截断描述，所以取两者中较大的一个。
+ */
+const VISION_MIN_TOKENS = 4096;
+const VISION_MAX_TOKENS = 32_000;
 
 /** Uint8Array → base64；分块拼接避免大图把调用栈打爆。 */
 function bytesToBase64(bytes: Uint8Array): string {
@@ -163,6 +180,17 @@ function bytesToBase64(bytes: Uint8Array): string {
  * 避免模型侧无法访问本站相对地址。
  */
 export async function describeCoverImage(env: Env, imageUrl: string, topic: string): Promise<string> {
+  const ai = await readAiSettings(env);
+  const visionModel = ai.visionModel.trim();
+  // 文本模型（DeepSeek 等）普遍不支持图片输入：把 image_url 发过去不会报错，
+  // 它只会照着「文章主题」编一段描述，看起来像解析结果、其实是幻觉。所以必须
+  // 显式配置一个视觉模型，没配就明确跳过，而不是拿编出来的内容当封面描述。
+  if (!visionModel) {
+    throw AppError.badRequest(
+      '未配置读图模型：请在「AI 设置」里填写支持图片输入的视觉模型（如 gpt-4o、qwen-vl-max）',
+    );
+  }
+
   const source = await loadImageSource(env, imageUrl, {
     maxSize: VISION_IMAGE_MAX_SIZE,
     maxSizeMessage: `封面图超过 ${VISION_IMAGE_MAX_SIZE / 1024 / 1024}MB，无法用于图片描述`,
@@ -188,7 +216,14 @@ export async function describeCoverImage(env: Env, imageUrl: string, topic: stri
     },
   ];
 
-  const { text } = await aiChatComplete(env, messages, undefined, VISION_TIMEOUT_MS);
+  const { text } = await aiChatComplete(
+    env,
+    messages,
+    undefined,
+    VISION_TIMEOUT_MS,
+    visionModel,
+    Math.min(VISION_MAX_TOKENS, Math.max(VISION_MIN_TOKENS, ai.maxTokens)),
+  );
   const description = text.trim();
   if (!description) throw AppError.upstream('视觉模型未返回图片描述');
   return description;

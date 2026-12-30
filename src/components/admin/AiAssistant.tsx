@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { useLocation } from 'react-router-dom';
-import type { AiChatAction, AiChatContext, AiChatMessage, AiChatResult, AiSettingsView, MediaItem } from '@shared/types';
-import { api, uploadMedia } from '../../lib/api';
+import { Link, useLocation } from 'react-router-dom';
+import type {
+  AiArticleWritingProgress,
+  AiChatAction,
+  AiChatContext,
+  AiChatMessage,
+  AiSettingsView,
+  MediaItem,
+} from '@shared/types';
+import { api, setAiRequestBudget, uploadMedia } from '../../lib/api';
+import { streamAiChat } from '../../lib/ai-chat';
 import { cn } from '../../lib/utils';
 import { Icon } from '../ui/icons';
 import { Spinner } from '../ui/Feedback';
@@ -17,8 +25,42 @@ interface ChatBubble {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  /** 推理模型的思考内容(流式累计)。 */
+  thinking?: string;
+  /** 生成过程中的阶段提示(正在理解、正在执行工具…)。 */
+  status?: string;
+  /** 该气泡仍在流式生成中。 */
+  streaming?: boolean;
   actions?: AiChatAction[];
   error?: boolean;
+  /** 服务端写作任务产出的最终正文（只用于界面预览，不进入下一轮对话上下文）。 */
+  draftText?: string;
+  /** 写作任务产出的草稿;有值时气泡下方显示「打开文章草稿」。 */
+  postId?: number;
+  slug?: string;
+}
+
+/** 可折叠的思考过程块:生成中默认展开,结束后可收起。 */
+function ThinkingBlock({ text, streaming }: { text: string; streaming: boolean }) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="mb-2 overflow-hidden rounded-lg border border-border/70 bg-surface/60">
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-[11px] font-medium text-muted transition-colors hover:text-fg"
+      >
+        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={12} />
+        <span>{streaming ? '思考中…' : '思考过程'}</span>
+        <span className="ml-auto font-normal text-faint">{text.length} 字</span>
+      </button>
+      {open && (
+        <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words border-t border-border/60 px-2 py-1.5 text-[11px] leading-relaxed text-muted">
+          {text}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function clampPosition(x: number, y: number): { x: number; y: number } {
@@ -63,7 +105,8 @@ function loadChat(): ChatBubble[] {
           (item as ChatBubble).role !== undefined &&
           typeof (item as ChatBubble).content === 'string',
       )
-      .slice(-40);
+      .slice(-40)
+      .map((item) => ({ ...item, streaming: false, status: undefined }));
   } catch {
     return [];
   }
@@ -104,6 +147,7 @@ export function AiAssistant() {
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const nextId = () => {
     idRef.current += 1;
@@ -116,6 +160,7 @@ export function AiAssistant() {
     try {
       const { data } = await api.get<AiSettingsView>('/ai/settings');
       setReady(data.ready);
+      setAiRequestBudget(data.timeoutMs);
     } catch {
       setReady(false);
     }
@@ -167,7 +212,9 @@ export function AiAssistant() {
 
   useEffect(() => {
     try {
-      window.sessionStorage.setItem(CHAT_KEY, JSON.stringify(bubbles.slice(-40)));
+      // 正文预览可能很长，不写进会话缓存（只保留对话本身，避免撑爆 sessionStorage）。
+      const slim = bubbles.slice(-40).map(({ draftText: _draftText, ...rest }) => rest);
+      window.sessionStorage.setItem(CHAT_KEY, JSON.stringify(slim));
     } catch {
       // Ignore quota / disabled storage.
     }
@@ -213,6 +260,21 @@ export function AiAssistant() {
     if (!drag.moved) setOpen((value) => !value);
   };
 
+  /**
+   * 写作任务（`write_article` 工具）在服务端一次跑完：正文分段、按最终正文配图、
+   * 生成封面、落库都在同一个请求里，这里只把 `writing` 进度事件画到当前气泡上。
+   */
+  const applyWriting = (bubble: ChatBubble, progress: AiArticleWritingProgress): ChatBubble => {
+    const next: ChatBubble = { ...bubble };
+    if (progress.text !== undefined) next.draftText = progress.text;
+    if (progress.detail) next.status = progress.detail;
+    if (progress.imageUrls && progress.imageUrls.length > 0) {
+      next.status = `已生成 ${progress.imageUrls.length} 张配图…`;
+    }
+    if (progress.coverUrl) next.status = '已生成封面…';
+    return next;
+  };
+
   /* -------------------------------------------------------------- sending */
 
   const send = async () => {
@@ -228,36 +290,87 @@ export function AiAssistant() {
     const content = parts.join('\n\n');
 
     const userBubble: ChatBubble = { id: nextId(), role: 'user', content };
+    const assistantId = nextId();
     const history = [...bubbles, userBubble];
-    setBubbles(history);
+    setBubbles([
+      ...history,
+      { id: assistantId, role: 'assistant', content: '', thinking: '', status: '正在连接…', streaming: true },
+    ]);
     setInput('');
     setAttachments([]);
     setSending(true);
 
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const patchAssistant = (patch: (bubble: ChatBubble) => ChatBubble) => {
+      setBubbles((prev) => prev.map((bubble) => (bubble.id === assistantId ? patch(bubble) : bubble)));
+    };
+
     try {
       const messages: AiChatMessage[] = history
-        .filter((bubble) => !bubble.error)
+        .filter((bubble) => !bubble.error && bubble.content.trim())
         .slice(-20)
         .map((bubble) => ({ role: bubble.role, content: bubble.content.slice(0, 8000) }));
-      const { data } = await api.post<AiChatResult>('/ai/chat', {
-        messages,
-        context: contextFromPath(location.pathname),
-      });
-      setBubbles((prev) => [
-        ...prev,
-        { id: nextId(), role: 'assistant', content: data.reply, actions: data.actions },
-      ]);
-    } catch (err) {
-      setBubbles((prev) => [
-        ...prev,
+      const result = await streamAiChat(
+        { messages, context: contextFromPath(location.pathname) },
         {
-          id: nextId(),
-          role: 'assistant',
-          content: err instanceof Error ? err.message : '请求失败，请稍后重试',
-          error: true,
+          signal: controller.signal,
+          onEvent: (event) => {
+            if (event.type === 'phase') {
+              patchAssistant((bubble) => ({ ...bubble, status: event.phase }));
+            } else if (event.type === 'thinking') {
+              patchAssistant((bubble) => ({
+                ...bubble,
+                status: undefined,
+                thinking: (bubble.thinking ?? '') + event.text,
+              }));
+            } else if (event.type === 'content') {
+              patchAssistant((bubble) => ({
+                ...bubble,
+                status: undefined,
+                content: bubble.content + event.text,
+              }));
+            } else if (event.type === 'action') {
+              patchAssistant((bubble) => ({
+                ...bubble,
+                actions: [...(bubble.actions ?? []), event.action],
+              }));
+            } else if (event.type === 'writing') {
+              patchAssistant((bubble) => applyWriting(bubble, event.progress));
+            }
+          },
         },
-      ]);
+      );
+      const draft = result.drafts?.[0];
+      patchAssistant((bubble) => ({
+        ...bubble,
+        // 流式时已累计了正文(可能包含工具调用前的过渡语);为空才退回最终结果。
+        content: bubble.content.trim() ? bubble.content : result.reply,
+        actions: result.actions.length > 0 ? result.actions : bubble.actions,
+        status: undefined,
+        streaming: false,
+        ...(draft ? { postId: draft.postId, slug: draft.slug } : {}),
+      }));
+    } catch (err) {
+      const aborted =
+        controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError');
+      const message = aborted
+        ? '已停止生成。'
+        : err instanceof Error
+          ? err.message
+          : '请求失败，请稍后重试';
+      patchAssistant((bubble) => {
+        const kept = bubble.content.trim();
+        return {
+          ...bubble,
+          content: kept ? `${bubble.content}\n\n${message}` : message,
+          status: undefined,
+          streaming: false,
+          error: aborted ? false : !kept,
+        };
+      });
     } finally {
+      abortRef.current = null;
       setSending(false);
     }
   };
@@ -288,6 +401,8 @@ export function AiAssistant() {
   };
 
   const clearChat = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
     setBubbles([]);
     setInput('');
     setAttachments([]);
@@ -386,7 +501,29 @@ export function AiAssistant() {
                         : 'bg-surface-2 text-fg',
                   )}
                 >
+                  {bubble.thinking && (
+                    <ThinkingBlock text={bubble.thinking} streaming={Boolean(bubble.streaming)} />
+                  )}
+                  {bubble.streaming && !bubble.content && (
+                    <span className="flex items-center gap-2 text-xs text-muted">
+                      <Spinner className="size-3.5" />
+                      {bubble.status || '正在思考…'}
+                    </span>
+                  )}
                   {bubble.content}
+                  {bubble.draftText && (
+                    <details className="mt-2 border-t border-fg/10 pt-2 text-xs">
+                      <summary className="cursor-pointer select-none text-muted">
+                        正文预览（{bubble.draftText.trim().length} 字）
+                      </summary>
+                      <div className="mt-1.5 max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-surface px-2 py-1.5 text-fg/90">
+                        {bubble.draftText}
+                      </div>
+                    </details>
+                  )}
+                  {bubble.streaming && bubble.content && (
+                    <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-current align-middle opacity-60" />
+                  )}
                   {bubble.actions && bubble.actions.length > 0 && (
                     <ul className="mt-2 space-y-1 border-t border-fg/10 pt-2 text-xs">
                       {bubble.actions.map((action, index) => (
@@ -401,18 +538,20 @@ export function AiAssistant() {
                       ))}
                     </ul>
                   )}
+                  {bubble.postId && !bubble.error && (
+                    <Link
+                      to={`/admin/posts/${bubble.slug || bubble.postId}`}
+                      onClick={() => setOpen(false)}
+                      className="mt-2 inline-flex items-center gap-1 text-xs font-medium text-brand hover:underline"
+                    >
+                      <Icon name="fileText" size={13} />
+                      打开文章草稿
+                    </Link>
+                  )}
                 </div>
               </div>
             ))}
 
-            {sending && (
-              <div className="flex justify-start">
-                <div className="flex items-center gap-2 rounded-2xl bg-surface-2 px-3 py-2 text-xs text-muted">
-                  <Spinner className="size-4" />
-                  正在思考…
-                </div>
-              </div>
-            )}
           </div>
 
           <div className="border-t border-border p-2.5">
@@ -471,16 +610,28 @@ export function AiAssistant() {
                 placeholder="输入消息，Enter 发送，Shift+Enter 换行"
                 className="max-h-32 min-h-9 flex-1 resize-none rounded-xl border border-border bg-surface-2/60 px-3 py-2 text-sm text-fg placeholder:text-faint focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/30"
               />
-              <button
-                type="button"
-                onClick={() => void send()}
-                disabled={sending || uploading || (!input.trim() && attachments.length === 0)}
-                title="发送"
-                aria-label="发送"
-                className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-brand text-brand-fg transition-opacity hover:opacity-90 disabled:opacity-40"
-              >
-                <Icon name="arrowUp" size={17} />
-              </button>
+              {sending ? (
+                <button
+                  type="button"
+                  onClick={() => abortRef.current?.abort()}
+                  title="停止生成"
+                  aria-label="停止生成"
+                  className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-surface-2 text-fg transition-colors hover:bg-danger/15 hover:text-danger"
+                >
+                  <span className="size-3 rounded-[2px] bg-current" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void send()}
+                  disabled={uploading || (!input.trim() && attachments.length === 0)}
+                  title="发送"
+                  aria-label="发送"
+                  className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-brand text-brand-fg transition-opacity hover:opacity-90 disabled:opacity-40"
+                >
+                  <Icon name="arrowUp" size={17} />
+                </button>
+              )}
             </div>
             <p className="mt-1 px-1 text-[10px] text-faint">
               AI 可能出错，执行删除或发布前请确认结果。

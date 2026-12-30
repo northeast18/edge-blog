@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { PostDetail } from '@shared/types';
 import { ApiError, api } from '../lib/api';
-import { formatDate, formatNumber } from '../lib/format';
+import { formatDate, formatNumber, readingMinutes } from '../lib/format';
 import { useAsync, useDocumentTitle, useMetaDescription } from '../hooks';
 import { useSettings } from '../providers/SettingsProvider';
 import { buttonStyles } from '../components/ui/Button';
@@ -12,7 +12,9 @@ import { PostCollection } from '../components/blog/PostListItem';
 import { TableOfContents } from '../components/blog/TableOfContents';
 import { ShareButtons } from '../components/blog/ShareButtons';
 import { CommentSection } from '../components/blog/CommentSection';
-import { Prose, useMarkdownToc } from '../components/blog/Prose';
+import { Prose, useContentToc } from '../components/blog/Prose';
+import { LabelPill, pillClass } from '../components/layout/PageIntro';
+import { cn } from '../lib/utils';
 
 /** Thin bar at the very top showing how far through the article you are. */
 function ReadingProgress() {
@@ -57,7 +59,7 @@ export function PostDetailPage() {
   const detail = post.data;
 
   // Read the body + headings once (memoised inside the component below).
-  const { html, toc } = useMarkdownToc(detail?.content_md ?? '');
+  const { html, toc } = useContentToc(detail?.content_md ?? '');
 
   useDocumentTitle(detail?.meta_title || detail?.title, settings.site.name);
   useMetaDescription(detail?.meta_description || detail?.excerpt);
@@ -102,8 +104,8 @@ export function PostDetailPage() {
         </span>
         <h1 className="text-2xl font-bold text-fg">文章不存在</h1>
         <p className="mt-2 text-sm text-muted">它可能已被删除，或从未发布。</p>
-        <Link to="/posts" className={buttonStyles({ className: 'mt-6' })}>
-          返回文章列表
+        <Link to="/" className={buttonStyles({ className: 'mt-6' })}>
+          返回首页
         </Link>
       </div>
     );
@@ -111,10 +113,12 @@ export function PostDetailPage() {
 
   const showToc = features.toc && toc.length >= 2;
   const published = detail.published_at ?? detail.created_at;
+  const minutes = readingMinutes(detail.word_count);
 
-  return (
-    <article className="container-page py-8 sm:py-12">
-      <ReadingProgress />
+  // 单栏阅读版式：面包屑、头部、正文、标签、评论全部共用同一列宽，
+  // 目录只在足够宽的屏幕上作为右侧栏出现，其余尺寸收进顶部折叠面板。
+  const articleContent = (
+    <>
       <nav className="mb-5 flex min-w-0 items-center gap-1.5 text-xs text-faint sm:mb-6">
         <Link to="/" className="no-underline transition-colors hover:text-fg">
           首页
@@ -134,31 +138,31 @@ export function PostDetailPage() {
             </Link>
           </>
         ) : (
-          <Link to="/posts" className="no-underline transition-colors hover:text-fg">
-            文章
-          </Link>
+          <span className="text-fg">文章</span>
         )}
       </nav>
 
-      <header>
+      {/* 文章头部：标题 + 导语 + 元信息。封面不再置顶，留给社交卡片（og:image）使用。 */}
+      <header className="pb-7 sm:pb-9">
         {detail.column ? (
           <Link
             to={`/columns/${detail.column.slug}`}
-            className="eb-kicker inline-flex items-center gap-1 no-underline hover:text-brand"
+            className={cn(pillClass, 'no-underline transition-colors hover:border-brand/40 hover:text-brand')}
           >
             <Icon name="columns" size={12} />
             专栏 · {detail.column.name}
           </Link>
         ) : (
-          <span className="eb-kicker">文章</span>
+          <LabelPill>文章</LabelPill>
         )}
-        <h1 className="mt-3 break-words font-heading text-[1.75rem] leading-tight tracking-tight text-fg text-balance sm:text-4xl lg:text-5xl">
+        <h1 className="eb-display mt-4 break-words text-[1.875rem] text-fg sm:text-[2.375rem] lg:text-[2.75rem]">
           {detail.title}
         </h1>
-        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-faint sm:mt-5">
+
+        <div className="mt-6 flex flex-wrap items-center gap-x-5 gap-y-3 text-xs text-faint sm:mt-7">
           {detail.author_name && (
-            <span className="inline-flex items-center gap-1.5">
-              <span className="flex size-6 items-center justify-center rounded-full bg-brand text-[11px] font-semibold text-brand-fg">
+            <span className="inline-flex items-center gap-2 text-muted">
+              <span className="flex size-7 items-center justify-center rounded-full bg-brand text-[11px] font-semibold text-brand-fg">
                 {detail.author_name.slice(0, 1).toUpperCase()}
               </span>
               {detail.author_name}
@@ -168,33 +172,26 @@ export function PostDetailPage() {
             <Icon name="calendar" size={13} />
             {formatDate(published, settings.site.locale)}
           </span>
+          <span className="inline-flex items-center gap-1.5">
+            <Icon name="clock" size={13} />
+            约 {minutes} 分钟
+          </span>
           {features.views && (
             <span className="inline-flex items-center gap-1.5">
               <Icon name="eye" size={13} />
               {formatNumber(detail.views)}
             </span>
           )}
+          <div className="ml-auto">
+            <ShareButtons title={detail.title} slug={detail.slug} />
+          </div>
         </div>
       </header>
 
-      {detail.cover_url && (
-        // Fixed aspect box reserves the space before the image loads (no CLS).
-        <div className="mt-6 aspect-[4/3] w-full overflow-hidden rounded-2xl bg-surface-2 shadow-card sm:mt-8 sm:aspect-[16/9]">
-          <img
-            src={detail.cover_url}
-            alt={detail.title}
-            // Hero image: it is the LCP element, so decode it with priority
-            // instead of lazily.
-            fetchPriority="high"
-            decoding="async"
-            className="h-full w-full object-cover"
-          />
-        </div>
-      )}
-
       {showToc && (
-        // Long reads used to have no navigation at all on phones.
-        <details className="mt-6 rounded-2xl bg-surface p-3.5 shadow-card sm:mt-8 sm:p-4 lg:hidden">
+        // 长文在窄屏/中屏上没有侧栏，用折叠面板保留导航。
+        // 卡面与正文块（引用/代码块）同一透明度，底图能透出来；实底会让它像一块贴片。
+        <details className="mt-6 rounded-xl border border-border/70 bg-surface/75 p-3.5 sm:mt-8 sm:p-4 lg:hidden">
           <summary className="cursor-pointer list-none text-sm font-semibold text-fg">
             <span className="inline-flex items-center gap-1.5">
               <Icon name="list" size={15} />
@@ -207,77 +204,94 @@ export function PostDetailPage() {
         </details>
       )}
 
-      <div className="mt-8 flex gap-10 sm:mt-10">
-        <div className="min-w-0 flex-1">
-          <Prose markdown={detail.content_md ?? ''} html={html} className="max-w-content" />
+      <div className="mt-8 sm:mt-10">
+        <Prose markdown={detail.content_md ?? ''} html={html} />
 
-          <div className="mt-8 flex flex-wrap items-center justify-between gap-4 pt-2 sm:mt-10">
-            <div className="flex flex-wrap gap-x-4 gap-y-2">
-              {detail.tags.map((tag) => (
-                <Link
-                  key={tag.id}
-                  to={`/posts?tag=${encodeURIComponent(tag.slug)}`}
-                  className="text-sm text-muted no-underline transition-colors hover:text-brand"
-                >
-                  #{tag.name}
-                </Link>
-              ))}
-            </div>
-            <ShareButtons title={detail.title} slug={detail.slug} />
+        {detail.tags.length > 0 && (
+          <div className="mt-10 flex flex-wrap items-center gap-2 border-t border-border/70 pt-6">
+            {detail.tags.map((tag) => (
+              <Link
+                key={tag.id}
+                to={`/?tag=${encodeURIComponent(tag.slug)}#latest`}
+                className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-surface px-3 py-1 text-xs font-medium text-muted no-underline transition-colors hover:border-brand/40 hover:text-brand"
+              >
+                <Icon name="tag" size={12} />
+                {tag.name}
+              </Link>
+            ))}
           </div>
-
-          {features.prevNext && (detail.prev || detail.next) && (
-            <nav className="mt-8 grid gap-4 sm:mt-10 sm:grid-cols-2">
-              {detail.prev ? (
-                <Link
-                  to={`/posts/${detail.prev.slug}`}
-                  className="group rounded-2xl bg-surface p-4 no-underline shadow-card transition-shadow hover:shadow-lift"
-                >
-                  <span className="eb-kicker inline-flex items-center gap-1.5">
-                    <Icon name="arrowLeft" size={12} />
-                    上一篇
-                  </span>
-                  <p className="mt-2 line-clamp-2 font-heading text-base text-fg transition-colors group-hover:text-brand">
-                    {detail.prev.title}
-                  </p>
-                </Link>
-              ) : (
-                <span />
-              )}
-              {detail.next && (
-                <Link
-                  to={`/posts/${detail.next.slug}`}
-                  className="group rounded-2xl bg-surface p-4 text-right no-underline shadow-card transition-shadow hover:shadow-lift"
-                >
-                  <span className="eb-kicker inline-flex items-center gap-1.5">
-                    下一篇
-                    <Icon name="arrowRight" size={12} />
-                  </span>
-                  <p className="mt-2 line-clamp-2 font-heading text-base text-fg transition-colors group-hover:text-brand">
-                    {detail.next.title}
-                  </p>
-                </Link>
-              )}
-            </nav>
-          )}
-
-          {features.comments && <CommentSection postSlug={detail.slug} />}
-        </div>
-
-        {showToc && (
-          <aside className="hidden w-56 shrink-0 lg:block">
-            <div className="rail-sticky">
-              <TableOfContents entries={toc} />
-            </div>
-          </aside>
         )}
+
+        {features.prevNext && (detail.prev || detail.next) && (
+          <nav
+            className={
+              detail.prev && detail.next
+                ? 'mt-8 grid gap-4 sm:mt-10 sm:grid-cols-2'
+                : 'mt-8 sm:mt-10'
+            }
+          >
+            {detail.prev && (
+              <Link
+                to={`/posts/${detail.prev.slug}`}
+                className="group flex flex-col gap-2 rounded-xl border border-border/70 bg-surface p-4 no-underline shadow-card transition-shadow hover:shadow-lift"
+              >
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+                  <Icon name="arrowLeft" size={12} />
+                  上一篇
+                </span>
+                <p className="line-clamp-2 font-heading text-base text-fg transition-colors group-hover:text-brand">
+                  {detail.prev.title}
+                </p>
+              </Link>
+            )}
+            {detail.next && (
+              <Link
+                to={`/posts/${detail.next.slug}`}
+                className="group flex flex-col gap-2 rounded-xl border border-border/70 bg-surface p-4 text-right no-underline shadow-card transition-shadow hover:shadow-lift"
+              >
+                <span className="inline-flex items-center gap-1.5 self-end text-xs font-medium text-muted">
+                  下一篇
+                  <Icon name="arrowRight" size={12} />
+                </span>
+                <p className="line-clamp-2 font-heading text-base text-fg transition-colors group-hover:text-brand">
+                  {detail.next.title}
+                </p>
+              </Link>
+            )}
+          </nav>
+        )}
+
+        {features.comments && <CommentSection postSlug={detail.slug} />}
       </div>
 
       {features.relatedPosts && detail.related.length > 0 && (
-        <section className="mt-14 sm:mt-20">
-          <h2 className="mb-4 font-heading text-xl tracking-tight text-fg sm:text-2xl">相关文章</h2>
+        <section className="mt-14 border-t border-border/60 pt-10 sm:mt-20 sm:pt-12">
+          <h2 className="mb-5 flex items-center gap-2.5 font-heading text-xl tracking-tight text-fg sm:text-2xl">
+            <span className="size-1.5 rounded-full bg-brand" aria-hidden="true" />
+            相关文章
+          </h2>
           <PostCollection posts={detail.related} />
         </section>
+      )}
+    </>
+  );
+
+  return (
+    <article className="container-page py-8 sm:py-12">
+      <ReadingProgress />
+      {showToc ? (
+        <div className="article-layout grid w-full gap-10 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-12">
+          <aside className="hidden lg:block">
+            {/* 目录比视口高时必须在卡片内部滚动，否则末尾几条永远看不到。
+                卡面同样走半透明：与正文块一致，不打断阅读区的通透层次。 */}
+            <div className="rail-sticky max-h-[calc(100dvh-7rem)] overflow-y-auto overscroll-contain rounded-2xl border border-border/70 bg-surface/75 p-4">
+              <TableOfContents entries={toc} />
+            </div>
+          </aside>
+          <div className="mx-auto w-full min-w-0 max-w-reading">{articleContent}</div>
+        </div>
+      ) : (
+        <div className="mx-auto w-full max-w-reading">{articleContent}</div>
       )}
     </article>
   );

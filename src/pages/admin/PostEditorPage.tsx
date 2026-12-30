@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type {
+  AiGenerateResult,
   AiSettingsView,
   ColumnSummary,
   MediaItem,
@@ -10,7 +11,8 @@ import type {
   WechatLengthReport,
   WechatSettingsView,
 } from '@shared/types';
-import { ApiError, api } from '../../lib/api';
+import { ApiError, api, setAiRequestBudget } from '../../lib/api';
+import { streamAiWrite } from '../../lib/ai-chat';
 import { prepareWechatAssets } from '../../lib/wechat-prepare';
 import { parseSqlDate } from '../../lib/format';
 import { useAsync, useDocumentTitle, useUnsavedChangesGuard } from '../../hooks';
@@ -23,6 +25,7 @@ import { Centered, Spinner } from '../../components/ui/Feedback';
 import { Section } from '../../components/ui/Section';
 import { Icon } from '../../components/ui/icons';
 import { MediaPicker } from '../../components/admin/MediaPicker';
+import { PageHeader } from '../../components/admin/PageChrome';
 import { MarkdownEditor } from '../../components/admin/MarkdownEditor';
 
 interface FormState {
@@ -110,7 +113,11 @@ export function PostEditorPage() {
   const [saving, setSaving] = useState(false);
   const [picker, setPicker] = useState<null | 'cover' | 'og'>(null);
   const [aiReady, setAiReady] = useState(false);
+  /** 生图是否可用：正文写完后按最终正文自动补配图。 */
+  const [aiImageReady, setAiImageReady] = useState(false);
   const [aiBusy, setAiBusy] = useState<null | 'excerpt' | 'content'>(null);
+  /** 正文分段接力已完成的段数(只用于按钮上显示进度)。 */
+  const [aiSegments, setAiSegments] = useState(0);
   const [wechatReady, setWechatReady] = useState(false);
   const [wechatPushing, setWechatPushing] = useState(false);
   const [wechatLength, setWechatLength] = useState<WechatLengthReport | null>(null);
@@ -185,7 +192,17 @@ export function PostEditorPage() {
     api
       .get<AiSettingsView>('/ai/settings')
       .then(({ data }) => {
-        if (!cancelled) setAiReady(data.ready);
+        if (cancelled) return;
+        setAiReady(data.ready);
+        setAiImageReady(
+          data.imageEnabled &&
+            Boolean(data.imageModel.trim()) &&
+            (data.imageProvider === 'cloudflare'
+              ? data.bindingAvailable
+              : data.hasImageApiKey),
+        );
+        // 前端等待上限跟随「AI 设置 → 请求超时」,不能写死 330 秒。
+        setAiRequestBudget(data.timeoutMs);
       })
       .catch(() => {
         /* AI is optional — silently hide the helpers */
@@ -213,7 +230,8 @@ export function PostEditorPage() {
 
   // 公众号正文长度预检:微信「2 万字符」统计的是渲染后的 HTML,和 Markdown
   // 字数差好几倍,所以输入停顿后按推送同一套逻辑算一遍,提前暴露超限。
-  // 图片消息的正文是纯文本、上限另有口径,不适用这套 HTML 统计,直接跳过。
+  // 图片消息的正文是纯文本、上限 1000 字,不适用这套 HTML 统计;超限由推送时的
+  // validateNewspicContent() 直接报错,不在这里做会和服务端口径不一致的估算。
   useEffect(() => {
     if (!wechatReady || wechatType !== 'news') {
       setWechatLength(null);
@@ -277,25 +295,59 @@ export function PostEditorPage() {
       return;
     }
     setAiBusy(mode);
+    setAiSegments(0);
+    let partialText = '';
+    const baseContent = form.contentMd;
+    const prefix = baseContent.trim() ? `${baseContent.trimEnd()}\n\n` : '';
     try {
-      const { data } = await api.post<{ text: string }>('/ai/generate', {
-        mode,
-        title: form.title.trim(),
-        contentMd: form.contentMd,
-      });
-      const text = data.text.trim();
       if (mode === 'excerpt') {
-        set('excerpt', text);
+        const { data } = await api.post<AiGenerateResult>('/ai/generate', {
+          mode,
+          title: form.title.trim(),
+          contentMd: form.contentMd,
+        });
+        set('excerpt', data.text.trim());
         success('摘要已生成');
-      } else {
-        const next = form.contentMd.trim() ? `${form.contentMd.trimEnd()}\n\n${text}\n` : `${text}\n`;
-        set('contentMd', next);
-        success('正文已生成');
+        return;
       }
+      // 正文由服务端一次跑完(分段续写 + 按最终正文配图)，编辑器只负责展示与落库。
+      const result = await streamAiWrite({
+        title: form.title.trim(),
+        sourceMd: baseContent,
+        illustrationCount: aiImageReady ? 2 : 0,
+        // 编辑器自己保存，不在这里新建草稿。
+        persist: false,
+        onProgress: (progress) => {
+          if (progress.text !== undefined) {
+            partialText = progress.text;
+            set('contentMd', `${prefix}${progress.text}`);
+          }
+          if (progress.segment !== undefined) setAiSegments(progress.segment);
+        },
+      });
+      const text = result.text.trim();
+      if (!text) throw new Error('AI 未返回正文，请稍后重试');
+      set('contentMd', `${prefix}${text}\n`);
+
+      const addedImages = result.imageUrls.length;
+      const imageWarning =
+        result.notes.length > 0 ? `；${result.notes.join('；')}` : '';
+      const imageSuffix = addedImages > 0 ? `，配图 ${addedImages} 张` : '';
+      success(
+        result.complete
+          ? `正文已生成（${result.segments} 段${imageSuffix}）${imageWarning}`
+          : `正文已生成 ${result.segments} 段，可能还没写完，请检查后继续${imageSuffix}${imageWarning}`,
+      );
     } catch (err) {
-      error(err instanceof Error ? err.message : 'AI 生成失败');
+      const message = err instanceof Error ? err.message : 'AI 生成失败';
+      if (partialText.trim()) {
+        error(`正文生成中断（已保留 ${partialText.trim().length} 字）：${message}`);
+      } else {
+        error(message);
+      }
     } finally {
       setAiBusy(null);
+      setAiSegments(0);
     }
   };
 
@@ -366,6 +418,7 @@ export function PostEditorPage() {
         updated: boolean;
         articleType: WechatArticleType;
         imageCount: number;
+        droppedImages?: number;
         repaired: boolean;
         contentMd?: string;
         coverUrl?: string | null;
@@ -382,11 +435,14 @@ export function PostEditorPage() {
       const skipped = prepared.warnings.length
         ? `；${prepared.warnings.length} 张图片未能在浏览器侧转换`
         : '';
+      const dropped = data.droppedImages
+        ? `；忽略 ${data.droppedImages} 个无效图片地址`
+        : '';
       const unit = data.articleType === 'newspic' ? '张图片' : '张正文图';
       success(
         data.updated
-          ? `已更新公众号草稿（同步 ${data.imageCount} ${unit}${fixed}${skipped}）`
-          : `已推送到公众号草稿（同步 ${data.imageCount} ${unit}${fixed}${skipped}）`,
+          ? `已更新公众号草稿（同步 ${data.imageCount} ${unit}${fixed}${skipped}${dropped}）`
+          : `已推送到公众号草稿（同步 ${data.imageCount} ${unit}${fixed}${skipped}${dropped}）`,
       );
     } catch (err) {
       error(err instanceof ApiError ? err.message : '推送失败');
@@ -448,11 +504,15 @@ export function PostEditorPage() {
         type="button"
         disabled={aiBusy !== null}
         onClick={() => void generateAi('content')}
-        title="让 AI 依据标题/要点撰写正文，生成内容会追加到末尾"
+        title={
+          aiImageReady
+            ? '让 AI 分段撰写正文，写完后再根据最终正文自动配 2 张图'
+            : '让 AI 分段撰写正文，生成内容会追加到末尾'
+        }
         className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-brand transition-colors hover:bg-brand/10 disabled:opacity-60"
       >
         <Icon name="sparkles" size={13} />
-        {aiBusy === 'content' ? '生成中…' : 'AI 生成正文'}
+        {aiBusy === 'content' ? (aiSegments > 0 ? `生成中（${aiSegments} 段）` : '生成中…') : 'AI 生成正文'}
       </button>
     </>
   ) : null;
@@ -490,66 +550,74 @@ export function PostEditorPage() {
           </div>
         </div>
       )}
-      <header className="mb-5 flex flex-wrap items-center justify-between gap-3 sm:mb-6">
-        <div className="flex items-center gap-3">
-          <Link to="/admin/posts" className="flex h-9 w-9 items-center justify-center rounded-md text-muted hover:bg-surface-2 hover:text-fg" aria-label="返回">
+      <PageHeader
+        leading={
+          <Link
+            to="/admin/posts"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-2 hover:text-fg"
+            aria-label="返回文章列表"
+          >
             <Icon name="arrowLeft" size={18} />
           </Link>
-          <h1 className="text-xl font-bold tracking-tight text-fg">{editing ? '编辑文章' : '新建文章'}</h1>
-        </div>
-        {/* 手机上三个操作挤在一行会溢出，允许换行并让保存按钮留在最后。 */}
-        <div className="flex flex-wrap items-center gap-2">
-          {dirty && (
-            <span className="hidden items-center gap-1.5 text-xs text-warning sm:inline-flex">
-              <span className="h-1.5 w-1.5 rounded-full bg-warning" />
-              未保存
-            </span>
-          )}
-          {wechatReady && wechatLength && (
-            <span
-              className={`hidden items-center gap-1.5 text-xs sm:inline-flex ${
-                wechatLength.ok ? 'text-faint' : 'text-danger'
-              }`}
-              title={`公众号正文 ${wechatLength.chars} 字符(上限 ${wechatLength.limitChars},原文 Markdown ${wechatLength.markdownChars} 字符);可见文字 ${wechatLength.visibleChars} 字符,标签与样式占 ${wechatLength.chars - wechatLength.visibleChars} 字符`}
-            >
-              <Icon name={wechatLength.ok ? 'globe' : 'alert'} size={13} />
-              <span>
-                公众号 {wechatLength.chars} / {wechatLength.limitChars} 字符
-                {wechatLength.ok ? '' : `(需删减 ${wechatLength.overChars})`}
+        }
+        title={editing ? '编辑文章' : '新建文章'}
+        description={editing ? '修改后点击保存；公众号推送使用当前编辑器里的最新内容。' : '写好后可直接保存为草稿，或发布到站点。'}
+        icon="fileText"
+        actions={
+          <>
+            {dirty && (
+              <span className="hidden items-center gap-1.5 text-xs text-warning sm:inline-flex">
+                <span className="h-1.5 w-1.5 rounded-full bg-warning" />
+                未保存
               </span>
-            </span>
-          )}
-          {editing && wechatReady && (
-            <>
-              <Select
-                aria-label="公众号推送类型"
-                value={wechatType}
-                onChange={(e) => setWechatType(e.target.value as WechatArticleType)}
-                wrapperClassName="w-36"
-                className="h-10 py-0 text-xs"
-                title="图文消息按文章排版推送；图片消息（贴图）只发图片与纯文字"
+            )}
+            {wechatReady && wechatLength && (
+              <span
+                className={`hidden items-center gap-1.5 text-xs sm:inline-flex ${
+                  wechatLength.ok ? 'text-faint' : 'text-danger'
+                }`}
+                title={`公众号 content ${wechatLength.chars} 字符(上限 ${wechatLength.limitChars},原文 Markdown ${wechatLength.markdownChars} 字符);正文(含封面) ${wechatLength.bodyChars} 字符,小程序卡片 ${wechatLength.cardChars} 字符;可见文字 ${wechatLength.visibleChars} 字符,标签与样式占 ${wechatLength.chars - wechatLength.visibleChars} 字符`}
               >
-                <option value="news">图文消息</option>
-                <option value="newspic">图片消息（贴图）</option>
-              </Select>
-              <Button
-                type="button"
-                variant="secondary"
-                loading={wechatPushing}
-                disabled={saving}
-                onClick={() => void pushToWechat()}
-              >
-                <Icon name="globe" size={16} />
-                推送到公众号草稿
-              </Button>
-            </>
-          )}
-          <Button type="submit" loading={saving}>
-            <Icon name="save" size={16} />
-            保存
-          </Button>
-        </div>
-      </header>
+                <Icon name={wechatLength.ok ? 'globe' : 'alert'} size={13} />
+                <span>
+                  公众号 {wechatLength.chars} / {wechatLength.limitChars} 字符
+                  {wechatLength.cardChars > 0 ? `（卡片 ${wechatLength.cardChars}）` : ''}
+                  {wechatLength.ok ? '' : `(需删减 ${wechatLength.overChars})`}
+                </span>
+              </span>
+            )}
+            {editing && wechatReady && (
+              <>
+                <Select
+                  aria-label="公众号推送类型"
+                  value={wechatType}
+                  onChange={(e) => setWechatType(e.target.value as WechatArticleType)}
+                  wrapperClassName="w-36"
+                  className="h-10 py-0 text-xs"
+                  title="图文消息按文章排版推送；图片消息（贴图）只发图片与纯文字"
+                >
+                  <option value="news">图文消息</option>
+                  <option value="newspic">图片消息（贴图）</option>
+                </Select>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  loading={wechatPushing}
+                  disabled={saving}
+                  onClick={() => void pushToWechat()}
+                >
+                  <Icon name="globe" size={16} />
+                  推送到公众号草稿
+                </Button>
+              </>
+            )}
+            <Button type="submit" loading={saving}>
+              <Icon name="save" size={16} />
+              保存
+            </Button>
+          </>
+        }
+      />
 
       <div className="grid gap-6 lg:grid-cols-[1fr_18rem]">
         <div className="space-y-4">

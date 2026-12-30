@@ -6,6 +6,7 @@ import {
   aiBindingAvailable,
   aiChatComplete,
   aiChatStream,
+  aiChatStreamDetailed,
   aiProviderReady,
   chatComplete,
   cloudflareModelId,
@@ -88,6 +89,19 @@ describe('extractReasoning', () => {
 });
 
 describe('aiChatComplete (cloudflare)', () => {
+  it('maxTokensOverride 覆盖设置里的 max_tokens', async () => {
+    const budgets: number[] = [];
+    const env = fakeEnv({ model: '@cf/zai-org/glm-4.7-flash', maxTokens: 512 }, {
+      run: async (_model: string, inputs: { max_tokens: number }) => {
+        budgets.push(inputs.max_tokens);
+        return { choices: [{ finish_reason: 'stop', message: { content: '详细描述' } }] };
+      },
+    });
+
+    await aiChatComplete(env, [{ role: 'user', content: '描述这张图' }], undefined, undefined, undefined, 4096);
+    expect(budgets).toEqual([4096]);
+  });
+
   it('retries with a larger token budget when reasoning exhausts max_tokens', async () => {
     const budgets: number[] = [];
     const env = fakeEnv({ model: '@cf/zai-org/glm-4.7-flash', maxTokens: 256 }, {
@@ -482,6 +496,51 @@ describe('请求超时', () => {
   });
 });
 
+describe('aiChatComplete 的读图模型覆盖', () => {
+  it('modelOverride 优先于主模型，并原样带上图片分片', async () => {
+    const originalFetch = globalThis.fetch;
+    let sentBody: Record<string, unknown> = {};
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      sentBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: '一位长发女性坐在木阶上' } }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    try {
+      const env = fakeEnv(
+        {
+          provider: 'custom',
+          baseUrl: 'https://ai.example.com/v1',
+          apiKey: 'k',
+          model: 'deepseek-v4.1-flash',
+        },
+        null,
+      );
+      await aiChatComplete(
+        env,
+        [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '请描述这张封面图' },
+              { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+            ],
+          },
+        ],
+        undefined,
+        undefined,
+        'qwen-vl-max',
+      );
+      expect(sentBody.model).toBe('qwen-vl-max');
+      expect(JSON.stringify(sentBody.messages)).toContain('data:image/png;base64');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 describe('readAiSettings 的 timeoutMs', () => {
   it('默认 5 分钟,老设置里没有该字段时也回落到 5 分钟', async () => {
     expect(AI_DEFAULTS.timeoutMs).toBe(300_000);
@@ -627,6 +686,124 @@ describe('aiChatStream (cloudflare)', () => {
     await expect(
       aiChatStream(env, [{ role: 'user', content: '你好' }], { timeoutMs: 400, idleTimeoutMs: 200 }),
     ).rejects.toThrow('流式输出超时');
+  });
+
+  it('aiChatStreamDetailed 保留首尾空白并带回 finish_reason', async () => {
+    const env = fakeEnv({}, {
+      run: async () => sseStream(['  第一段\n', '\n第二段\n'], 'length'),
+    });
+    const result = await aiChatStreamDetailed(env, [{ role: 'user', content: '写正文' }]);
+    // 分段接力靠未 trim 的原始文本保持段落衔接,靠 finish 判断是否写完。
+    expect(result.text).toBe('  第一段\n\n第二段\n');
+    expect(result.finish).toBe('length');
+  });
+
+  it('流式输出把 reasoning_content 分片交给 onDelta 并累计到 reasoning', async () => {
+    const encoder = new TextEncoder();
+    const frames = [
+      { choices: [{ delta: { reasoning_content: '先想' } }] },
+      { choices: [{ delta: { reasoning_content: '一下' } }] },
+      { choices: [{ delta: { content: '答案' } }] },
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+        }
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    const env = fakeEnv({}, { run: async () => stream });
+    const deltas: Array<{ text?: string; reasoning?: string }> = [];
+    const result = await aiChatStreamDetailed(env, [{ role: 'user', content: '你好' }], {
+      onDelta: (delta) => deltas.push(delta),
+    });
+    expect(deltas.filter((d) => d.reasoning).map((d) => d.reasoning)).toEqual(['先想', '一下']);
+    expect(deltas.filter((d) => d.text).map((d) => d.text)).toEqual(['答案']);
+    expect(result.reasoning).toBe('先想一下');
+    expect(result.text).toBe('答案');
+  });
+
+  it('流式分片里的 tool_calls 增量会拼成完整调用,且顶层重复分片不会翻倍', async () => {
+    const encoder = new TextEncoder();
+    const firstFragment = {
+      index: 0,
+      id: 'call_1',
+      function: { name: 'list_posts', arguments: '{"limit":' },
+    };
+    const frames = [
+      // 同一片段同时出现在顶层 tool_calls 与 delta.tool_calls:只能取一份。
+      { tool_calls: [firstFragment], choices: [{ delta: { tool_calls: [firstFragment] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '5}' } }] } }] },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+    ];
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+        }
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    let seenInputs: Record<string, unknown> = {};
+    const env = fakeEnv({}, {
+      run: async (_model: string, inputs: Record<string, unknown>) => {
+        seenInputs = inputs;
+        return stream;
+      },
+    });
+    const tools = [
+      {
+        type: 'function' as const,
+        function: { name: 'list_posts', description: 'list', parameters: {} },
+      },
+    ];
+    const result = await aiChatStreamDetailed(env, [{ role: 'user', content: '看文章' }], { tools });
+    expect(result.text).toBe('');
+    expect(result.toolCalls).toEqual([
+      { id: 'call_1', name: 'list_posts', arguments: '{"limit":5}' },
+    ]);
+    expect(seenInputs.tools).toEqual(tools);
+    expect(seenInputs.tool_choice).toBe('auto');
+  });
+
+  it('等待首个分片的时间也计入整体预算', async () => {
+    vi.useFakeTimers();
+    try {
+      // 0.5s 后才拿到流、0.7s 收到唯一一个分片;整体预算 1s。
+      // 旧实现从「开始读流」才计时,会拖到 1.5s;现在必须在 1s 报超时。
+      const env = fakeEnv({}, {
+        run: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          return new ReadableStream<Uint8Array>({
+            start(controller) {
+              setTimeout(() => {
+                controller.enqueue(
+                  new TextEncoder().encode('data: {"choices":[{"delta":{"content":"x"}}]}\n\n'),
+                );
+              }, 200);
+            },
+          });
+        },
+      });
+      const promise = aiChatStreamDetailed(env, [{ role: 'user', content: '写正文' }], {
+        timeoutMs: 1_000,
+        idleTimeoutMs: 600,
+      });
+      const outcome = promise.then(() => 'resolved', () => 'rejected');
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(await Promise.race([outcome, Promise.resolve('pending')])).toBe('pending');
+
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(promise).rejects.toThrow('流式输出超时');
+      expect(await outcome).toBe('rejected');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

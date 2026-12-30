@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildWechatBody, measureWechatBody, WECHAT_IMAGE_URL_CHARS } from '../functions/lib/wechat-length';
-import { renderWechatPlainText } from '../functions/lib/wechat-render';
+import { renderWechatPlainText, validateNewspicContent } from '../functions/lib/wechat-render';
 
 const COVER = 'https://images.example/cover.jpg';
 
@@ -16,6 +16,23 @@ describe('renderWechatPlainText（图片消息正文）', () => {
     expect(result.text).not.toContain('<');
     expect(result.text).not.toContain('style=');
     expect(result.images).toEqual(['https://images.example/a.jpg']);
+  });
+});
+
+describe('validateNewspicContent（图片消息正文 1000 字上限）', () => {
+  it('1000 字以内通过，超过 1000 字报出当前字数与需删减字数', () => {
+    expect(validateNewspicContent('字'.repeat(1000))).toBeNull();
+
+    const error = validateNewspicContent('字'.repeat(1001));
+    expect(error).toContain('图片消息正文 1001 字');
+    expect(error).toContain('1000 字上限');
+    expect(error).toContain('至少需删减 1 字');
+    expect(error).toContain('图文消息');
+  });
+
+  it('代码块里的文字也计入正文，不能只统计围栏外的说明文字', () => {
+    const rendered = renderWechatPlainText(`提示词：\n\n\`\`\`\n${'字'.repeat(1000)}\n\`\`\``);
+    expect(validateNewspicContent(rendered.text)).not.toBeNull();
   });
 });
 
@@ -68,6 +85,33 @@ describe('buildWechatBody', () => {
   });
 });
 
+describe('原样转发的 HTML 正文', () => {
+  it('保留内联样式，并把 <img> 换成可回填的占位符', () => {
+    const html =
+      '<div id="wx-article"><section style="background:#16181d"><p style="color:#fbf8f2">你好</p></section><img src="/media/a.png" style="width:100%"></div>';
+    const body = buildWechatBody({ markdown: html });
+
+    expect(body.html).toContain('background:#16181d');
+    expect(body.html).toContain('color:#fbf8f2');
+    expect(body.html).toContain('{{WXIMG:0}}');
+    expect(body.images).toHaveLength(1);
+    expect(body.images[0]?.url).toBe('/media/a.png');
+    expect(measureWechatBody(body, html).ok).toBe(true);
+  });
+
+  it('清掉 script / style / 事件属性，正文不受影响', () => {
+    const html =
+      '<div id="wx-article"><script>alert(1)</script><style>.x{color:red}</style><p onclick="evil()" style="color:red">正文</p></div>';
+    const body = buildWechatBody({ markdown: html });
+
+    expect(body.html).not.toContain('<script');
+    expect(body.html).not.toContain('<style');
+    expect(body.html).not.toContain('onclick');
+    expect(body.html).toContain('正文');
+    expect(body.html).toContain('style="color:red"');
+  });
+});
+
 describe('measureWechatBody', () => {
   it('字符数按渲染后的 HTML 计算,并随图片地址估算增加', () => {
     const markdown = '# 标题\n\n一段正文,带 ![图](https://images.example/a.png) 图片。';
@@ -113,5 +157,36 @@ describe('measureWechatBody', () => {
 
     expect(withCard.cardChars).toBeGreaterThan(0);
     expect(withCard.chars - withoutCard.chars).toBe(withCard.cardChars);
+  });
+
+  it('空正文仍然有字数时，能拆出「正文 / 小程序卡片」两部分', () => {
+    const card = {
+      appId: 'wx123',
+      path: 'pages/index/index',
+      title: '获取最新版软件下载地址',
+      desc: '最新绿色软件下载，影视，美图，小说软件应有尽有',
+      image: 'https://images.example/card.jpg',
+      button: '立即打开',
+    };
+    const emptyWithCard = measureWechatBody(buildWechatBody({ markdown: '', card }), '');
+    expect(emptyWithCard.bodyChars).toBe(0);
+    expect(emptyWithCard.cardChars).toBeGreaterThan(1000);
+    expect(emptyWithCard.chars).toBe(emptyWithCard.bodyChars + emptyWithCard.cardChars);
+
+    const emptyWithCoverAndCard = measureWechatBody(
+      buildWechatBody({
+        markdown: '',
+        coverUrl: COVER,
+        bodyCoverPosition: 'top',
+        card,
+      }),
+      '',
+    );
+    // 空文章 + 封面 + 卡片：正文只剩封面块，卡片仍是主要开销
+    expect(emptyWithCoverAndCard.bodyChars).toBeGreaterThan(0);
+    expect(emptyWithCoverAndCard.cardChars).toBe(emptyWithCard.cardChars);
+    expect(emptyWithCoverAndCard.chars).toBe(
+      emptyWithCoverAndCard.bodyChars + emptyWithCoverAndCard.cardChars,
+    );
   });
 });
